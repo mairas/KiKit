@@ -1,13 +1,15 @@
 from copy import deepcopy
 import itertools
-from pcbnewTransition import pcbnew, isV6
+import textwrap
+import pcbnew
+from pcbnew import LoadBoard, ToMM, VECTOR2I, BOX2I, EDA_ANGLE
 from kikit import sexpr
 from kikit.common import normalize
+from kikit.pcbnew_utils import resolveItem, setDoNotAllowZoneFills, DIM_UNITS_MODE_MM
+
+from pathlib import Path
 
 from typing import Any, Callable, Dict, Iterable, List, Set, Tuple, Union
-
-from pcbnew import (GetBoard, LoadBoard,
-                    FromMM, ToMM, wxPoint, wxRect, wxRectMM, wxPointMM)
 from enum import Enum
 from shapely.geometry import (Polygon, MultiPolygon, Point, LineString, box,
                               GeometryCollection, MultiLineString)
@@ -18,25 +20,48 @@ from itertools import product, chain
 import numpy as np
 import os
 import json
+import re
+import fnmatch
 from collections import OrderedDict
+from dataclasses import dataclass
 
 from kikit import substrate
 from kikit import units
-from kikit.substrate import Substrate, linestringToKicad, extractRings
-from kikit.defs import STROKE_T, Layer, EDA_TEXT_HJUSTIFY_T, EDA_TEXT_VJUSTIFY_T, PAPER_SIZES
+from kikit.kicadUtil import getPageDimensionsFromAst
+from kikit.substrate import Substrate, linestringToKicad, extractRings, TabError, TabFilletError
+from kikit.defs import PAPER_DIMENSIONS, STROKE_T, Layer, EDA_TEXT_HJUSTIFY_T, EDA_TEXT_VJUSTIFY_T, PAPER_SIZES
 from kikit.common import *
-from kikit.sexpr import parseSexprF, SExpr, Atom
+from kikit.sexpr import isElement, parseSexprF, SExpr, Atom, findNode, parseSexprListF
 from kikit.annotations import AnnotationReader, TabAnnotation
 from kikit.drc import DrcExclusion, readBoardDrcExclusions, serializeExclusion
+from kikit.units import mm, deg, inch
+from kikit.pcbnew_utils import increaseZonePriorities
 
 class PanelError(RuntimeError):
     pass
+
+class TooLargeError(PanelError):
+    pass
+
+class NonFatalErrors(PanelError):
+    def __init__(self, errors: List[Tuple[KiPoint, str]]) -> None:
+        multiple = len(errors) > 1
+
+        message = f"There {'are' if multiple else 'is'} {len(errors)} error{'s' if multiple else ''} in the panel. The panel with error markers was saved for inspection.\n\n"
+        message += "The following errors occurred:\n"
+        for pos, err in errors:
+            message += f"- Location [{toMm(pos[0])}, {toMm(pos[1])}]\n"
+            message += textwrap.indent(err, "  ")
+            if not message.endswith("\n"):
+                message += "\n"
+        message = message[:-1]
+        super().__init__(message)
 
 def identity(x):
     return x
 
 class GridPlacerBase:
-    def position(self, i: int, j: int, boardSize: Optional[wxRect]) -> wxPoint:
+    def position(self, i: int, j: int, boardSize: Optional[BOX2I]) -> VECTOR2I:
         """
         Given row and col coords of a board, return physical physical position
         of the board. All function calls (except for 0, 0) also receive board
@@ -47,68 +72,88 @@ class GridPlacerBase:
         """
         raise NotImplementedError("GridPlacerBase.position has to be overridden")
 
-    def rotation(self, i: int, j: int) -> int:
+    def rotation(self, i: int, j: int) -> KiAngle:
         """
         Given row and col coords of a board, return the orientation of the board
         """
-        return 0
+        return EDA_ANGLE(0, pcbnew.DEGREES_T)
 
 class BasicGridPosition(GridPlacerBase):
     """
     Specify board position in the grid.
+    Supports optional odd-row/odd-column spacing offsets.
     """
     def __init__(self, horSpace: int, verSpace: int,
-                 hbonewidth: int=0, vbonewidth: int=0,
-                 hboneskip: int=0, vboneskip: int=0) -> None:
+                 hbonewidth: int = 0, vbonewidth: int = 0,
+                 hboneskip: int = 0, vboneskip: int = 0,
+                 hbonefirst: int = 0, vbonefirst: int = 0,
+                 hevendiff: int = 0, vevendiff: int = 0) -> None:
         self.horSpace = horSpace
         self.verSpace = verSpace
         self.hbonewidth = hbonewidth
         self.vbonewidth = vbonewidth
         self.hboneskip = hboneskip
         self.vboneskip = vboneskip
+        self.hbonefirst = hbonefirst
+        self.vbonefirst = vbonefirst
+        self.hevendiff = hevendiff
+        self.vevendiff = vevendiff
 
-    def position(self, i: int, j: int, boardSize: Optional[wxRect]) -> wxPoint:
+    def position(self, i: int, j: int, boardSize: Optional[BOX2I]) -> VECTOR2I:
         if boardSize is None:
             assert i == 0 and j == 0
-            return wxPoint(0, 0)
-        hbonecount = 0 if self.hbonewidth == 0 \
-                       else i // (self.hboneskip + 1)
-        vbonecount = 0 if self.vbonewidth == 0 \
-                       else j // (self.vboneskip + 1)
-        return wxPoint(j * (boardSize.GetWidth() + self.horSpace) + \
-                            vbonecount * (self.vbonewidth + self.horSpace),
-                       i * (boardSize.GetHeight() + self.verSpace) + \
-                            hbonecount * (self.hbonewidth + self.verSpace))
+            boardSize = BOX2I(VECTOR2I(0, 0), VECTOR2I(0, 0))
+        w = boardSize.GetWidth()
+        h = boardSize.GetHeight()
 
-    def rotation(self, i: int, j: int) -> int:
-        return 0
+        # Accumulate horizontal offset
+        x = 0
+        for col in range(j):
+            delta = self.horSpace + (self.hevendiff if col % 2 == 1 else 0)
+            x += w + delta
+
+        vbonecount = 0 if self.vbonewidth == 0 \
+            else max((j + self.vbonefirst) // (self.vboneskip + 1), 0)
+        x += vbonecount * (self.vbonewidth + self.horSpace)
+
+        # Accumulate vertical offset
+        y = 0
+        for row in range(i):
+            delta = self.verSpace + (self.vevendiff if row % 2 == 1 else 0)
+            y += h + delta
+
+        hbonecount = 0 if self.hbonewidth == 0 \
+            else max((i + self.hbonefirst) // (self.hboneskip + 1), 0)
+        y += hbonecount * (self.hbonewidth + self.verSpace)
+
+        return toKiCADPoint((x, y))
 
 class OddEvenRowsPosition(BasicGridPosition):
     """
     Rotate boards by 180° for every row
     """
-    def rotation(self, i: int, j: int) -> int:
+    def rotation(self, i: int, j: int) -> KiAngle:
         if i % 2 == 0:
-            return 0
-        return 1800
+            return EDA_ANGLE(0, pcbnew.DEGREES_T)
+        return EDA_ANGLE(180, pcbnew.DEGREES_T)
 
 class OddEvenColumnPosition(BasicGridPosition):
     """
     Rotate boards by 180° for every column
     """
-    def rotation(self, i: int, j: int) -> int:
+    def rotation(self, i: int, j: int) -> KiAngle:
         if j % 2 == 0:
-            return 0
-        return 1800
+            return EDA_ANGLE(0, pcbnew.DEGREES_T)
+        return EDA_ANGLE(180, pcbnew.DEGREES_T)
 
 class OddEvenRowsColumnsPosition(BasicGridPosition):
     """
     Rotate boards by 180 for every row and column
     """
-    def rotation(self, i: int, j: int) -> int:
+    def rotation(self, i: int, j: int) -> KiAngle:
         if (i % 2) == (j % 2):
-            return 0
-        return 1800
+            return EDA_ANGLE(0, pcbnew.DEGREES_T)
+        return EDA_ANGLE(180, pcbnew.DEGREES_T)
 
 
 class Origin(Enum):
@@ -124,8 +169,8 @@ class NetClass():
     Internal representation of a netclass. Work-around for KiCAD 6.0.6 missing
     support for netclasses in API
     """
-    def __init__(self, settings: Any) -> None:
-        self.data = settings
+    def __init__(self, netClassDef: Any) -> None:
+        self.data = netClassDef
         self.nets: Set[str] = set()
 
     @property
@@ -140,23 +185,21 @@ class NetClass():
         self.nets.add(netname)
 
     def serialize(self) -> Any:
-        data = deepcopy(self.data)
-        data["nets"] = list(self.nets)
-        return data
+        return deepcopy(self.data)
 
 def getOriginCoord(origin, bBox):
-    """Returns real coordinates (wxPoint) of the origin for given bounding box"""
+    """Returns real coordinates (VECTOR2I) of the origin for given bounding box"""
     if origin == Origin.Center:
-        return wxPoint(bBox.GetX() + bBox.GetWidth() // 2,
-                       bBox.GetY() + bBox.GetHeight() // 2)
+        return VECTOR2I(bBox.GetX() + bBox.GetWidth() // 2,
+                        bBox.GetY() + bBox.GetHeight() // 2)
     if origin == Origin.TopLeft:
-        return wxPoint(bBox.GetX(), bBox.GetY())
+        return VECTOR2I(bBox.GetX(), bBox.GetY())
     if origin == Origin.TopRight:
-        return wxPoint(bBox.GetX() + bBox.GetWidth(), bBox.GetY())
+        return VECTOR2I(bBox.GetX() + bBox.GetWidth(), bBox.GetY())
     if origin == Origin.BottomLeft:
-        return wxPoint(bBox.GetX(), bBox.GetY() + bBox.GetHeight())
+        return VECTOR2I(bBox.GetX(), bBox.GetY() + bBox.GetHeight())
     if origin == Origin.BottomRight:
-        return wxPoint(bBox.GetX() + bBox.GetWidth(), bBox.GetY() + bBox.GetHeight())
+        return VECTOR2I(bBox.GetX() + bBox.GetWidth(), bBox.GetY() + bBox.GetHeight())
 
 def appendItem(board: pcbnew.BOARD, item: pcbnew.BOARD_ITEM,
                yieldMapping: Optional[Callable[[str, str], None]]=None) -> None:
@@ -173,7 +216,7 @@ def appendItem(board: pcbnew.BOARD, item: pcbnew.BOARD_ITEM,
     except TypeError: # Footprint has overridden the method, cannot be called directly
         newItem = pcbnew.Cast_to_BOARD_ITEM(item).Duplicate().Cast()
     board.Add(newItem)
-    if not isV6() or not yieldMapping:
+    if not yieldMapping:
         return
     if isinstance(item, pcbnew.FOOTPRINT):
         newFootprint = pcbnew.Cast_to_FOOTPRINT(newItem)
@@ -193,13 +236,13 @@ def remapNets(collection, mapping):
     for item in collection:
         item.SetNetCode(mapping[item.GetNetname()].GetNetCode())
 
-ToPolygonGeometry = Union[Polygon, wxRect, Substrate]
+ToPolygonGeometry = Union[Polygon, BOX2I, Substrate]
 def toPolygon(entity: Union[List[ToPolygonGeometry], ToPolygonGeometry]) -> Polygon:
     if isinstance(entity, list):
         return list([toPolygon(e) for e in entity])
     if isinstance(entity, Polygon) or isinstance(entity, MultiPolygon):
         return entity
-    if isinstance(entity, wxRect):
+    if isinstance(entity, BOX2I):
         return Polygon([
             (entity.GetX(), entity.GetY()),
             (entity.GetX() + entity.GetWidth(), entity.GetY()),
@@ -214,17 +257,18 @@ def rectString(rect):
                 ToMM(rect.GetX()), ToMM(rect.GetY()),
                 ToMM(rect.GetWidth()), ToMM(rect.GetHeight()))
 
-def expandRect(rect: wxRect, offsetX: KiLength, offsetY: Optional[KiLength]=None):
+def expandRect(rect: BOX2I, offsetX: KiLength, offsetY: Optional[KiLength]=None):
     """
-    Given a wxRect returns a new rectangle, which is larger in all directions
+    Given a BOX2I returns a new rectangle, which is larger in all directions
     by offset. If only offsetX is passed, it used for both X and Y offset
     """
     if offsetY is None:
         offsetY = offsetX
     offsetX = int(offsetX)
     offsetY = int(offsetY)
-    return wxRect(rect.GetX() - offsetX, rect.GetY() - offsetY,
-        rect.GetWidth() + 2 * offsetX, rect.GetHeight() + 2 * offsetY)
+    return BOX2I(
+            VECTOR2I(rect.GetX() - offsetX, rect.GetY() - offsetY),
+            VECTOR2I(rect.GetWidth() + 2 * offsetX, rect.GetHeight() + 2 * offsetY))
 
 def rectToRing(rect):
     return [
@@ -239,18 +283,18 @@ def roundPoint(point, precision=-4):
         return Point(round(point.x, precision), round(point.y, precision))
     return Point(round(point[0], precision), round(point[1], precision))
 
-def doTransformation(point: KiKitPoint, rotation: KiAngle, origin: KiKitPoint, translation: KiKitPoint) -> wxPoint:
+def doTransformation(point: KiPoint, rotation: KiAngle, origin: KiPoint, translation: KiPoint) -> VECTOR2I:
     """
     Abuses KiCAD to perform a tranformation of a point
     """
     segment = pcbnew.PCB_SHAPE()
     segment.SetShape(STROKE_T.S_SEGMENT)
-    segment.SetStart(wxPoint(int(point[0]), int(point[1])))
-    segment.SetEnd(wxPoint(0, 0))
-    segment.Rotate(wxPoint(int(origin[0]), int(origin[1])), -rotation)
-    segment.Move(wxPoint(translation[0], translation[1]))
-    # We build a fresh wxPoint - otherwise there is a shared reference
-    return wxPoint(segment.GetStartX(), segment.GetStartY())
+    segment.SetStart(toKiCADPoint(point))
+    segment.SetEnd(VECTOR2I(0, 0))
+    segment.Rotate(toKiCADPoint(origin), -1 * rotation)
+    segment.Move(toKiCADPoint(translation))
+    # We build a fresh VECTOR2I - otherwise there is a shared reference
+    return VECTOR2I(segment.GetStartX(), segment.GetStartY())
 
 def undoTransformation(point, rotation, origin, translation):
     """
@@ -261,12 +305,12 @@ def undoTransformation(point, rotation, origin, translation):
     # Abuse PcbNew to do so
     segment = pcbnew.PCB_SHAPE()
     segment.SetShape(STROKE_T.S_SEGMENT)
-    segment.SetStart(wxPoint(int(point[0]), int(point[1])))
-    segment.SetEnd(wxPoint(0, 0))
-    segment.Move(wxPoint(-translation[0], -translation[1]))
-    segment.Rotate(origin, -rotation)
-    # We build a fresh wxPoint - otherwise there is a shared reference
-    return wxPoint(segment.GetStartX(), segment.GetStartY())
+    segment.SetStart(VECTOR2I(int(point[0]), int(point[1])))
+    segment.SetEnd(VECTOR2I(0, 0))
+    segment.Move(VECTOR2I(-translation[0], -translation[1]))
+    segment.Rotate(origin, -1 * rotation)
+    # We build a fresh VECTOR2I - otherwise there is a shared reference
+    return VECTOR2I(segment.GetStartX(), segment.GetStartY())
 
 def removeCutsFromFootprint(footprint):
     """
@@ -302,19 +346,35 @@ def renameNets(board, renamer):
     remapNets(board.GetPads(), newNetMapping)
     remapNets(board.GetTracks(), newNetMapping)
     remapNets(board.Zones(), newNetMapping)
+    remapNets((d for d in board.GetDrawings()
+               if hasattr(d, "GetNetname") and d.GetNetname() in newNetMapping), newNetMapping)
 
     for name in originalNetNames:
         if name != "" and name not in newNames:
             board.RemoveNative(netinfo.GetNetItem(name))
 
-def renameRefs(board, renamer):
+def renameRefs(board, renamer, bakeRef):
     """
     Given a board and renaming function (taking original name, returning new
     name) renames the references
     """
     for footprint in board.GetFootprints():
-        ref = footprint.Reference().GetText()
-        footprint.Reference().SetText(renamer(ref))
+        ref = footprint.Reference()
+        if bakeRef:
+            textObject = pcbnew.PCB_TEXT(board)
+            textObject.SetText(ref.GetText())
+            textObject.SetTextX(ref.GetTextPos()[0])
+            textObject.SetTextY(ref.GetTextPos()[1])
+            textObject.SetTextThickness(ref.GetTextThickness())
+            textObject.SetTextSize(ref.GetTextSize())
+            textObject.SetHorizJustify(ref.GetHorizJustify())
+            textObject.SetVertJustify(ref.GetVertJustify())
+            textObject.SetTextAngle(ref.GetTextAngle())
+            textObject.SetLayer(ref.GetLayer())
+            textObject.SetMirrored(ref.IsMirrored())
+            board.Add(textObject)
+            ref.SetVisible(False)
+        ref.SetText(renamer(ref.GetText()))
 
 def isBoardEdge(edge):
     """
@@ -322,11 +382,7 @@ def isBoardEdge(edge):
 
     The rule is: all drawings on Edge.Cuts layer are edges.
     """
-    return isinstance(edge, pcbnew.PCB_SHAPE) and edge.GetLayerName() == "Edge.Cuts"
-
-def increaseZonePriorities(board, amount=1):
-    for zone in board.Zones():
-        zone.SetPriority(zone.GetPriority() + amount)
+    return isinstance(edge, pcbnew.PCB_SHAPE) and edge.GetLayer() == pcbnew.Edge_Cuts
 
 def tabSpacing(width, count):
     """
@@ -357,7 +413,33 @@ def polygonToZone(polygon, board):
         zone.Outline().AddHole(linestringToKicad(boundary))
     return zone
 
-def buildTabs(substrate, partitionLines, tabAnnotations):
+def cropZoneByPolygon(zone: pcbnew.ZONE, polygon: Polygon) -> None:
+    """
+    Modify the zone so it is cropped by the polygon. If the zone is split into
+    multiple zones, return all of them. Handles holes in both the original zone
+    and the cropping polygon.
+    """
+    zoneGeom = substrate.shapePolyToShapely(zone.Outline())
+    if not zoneGeom.is_valid:
+        # The zones might be self-intersecting.
+        zoneGeom = zoneGeom.buffer(0)
+        if not zoneGeom.is_valid:
+            raise PanelError("Zone geometry is invalid")
+    intersection = zoneGeom.intersection(polygon)
+
+    zone.Outline().RemoveAllContours()
+    geoms = [intersection] if isinstance(intersection, Polygon) else intersection.geoms
+    for geom in geoms:
+        if not hasattr(geom, "exterior"):
+            continue
+        zone.Outline().AddOutline(linestringToKicad(geom.exterior))
+        for hole in geom.interiors:
+            zone.Outline().AddHole(linestringToKicad(hole))
+
+def buildTabs(panel: "Panel", substrate: Substrate,
+              partitionLines: Union[GeometryCollection, LineString],
+              tabAnnotations: Iterable[TabAnnotation], fillet: KiLength = 0) -> \
+                Tuple[List[Polygon], List[LineString]]:
     """
     Given substrate, partitionLines of the substrate and an iterable of tab
     annotations, build tabs. Note that if the tab does not hit the partition
@@ -367,12 +449,57 @@ def buildTabs(substrate, partitionLines, tabAnnotations):
     """
     tabs, cuts = [], []
     for annotation in tabAnnotations:
-        t, c = substrate.tab(annotation.origin, annotation.direction,
-            annotation.width, partitionLines, annotation.maxLength)
-        if t is not None:
-            tabs.append(t)
-            cuts.append(c)
+        try:
+            t, c = substrate.tab(annotation.origin, annotation.direction,
+                annotation.width, partitionLines, annotation.maxLength, fillet)
+            if t is not None:
+                tabs.append(t)
+                cuts.append(c)
+        except TabError as e:
+            panel._renderLines(
+                [constructArrow(annotation.origin, annotation.direction, fromMm(3), fromMm(1))],
+                Layer.Margin)
+            panel.reportError(toKiCADPoint(e.origin), str(e))
     return tabs, cuts
+
+def addFrameFillets(frameGeometry, boardSubstrates, fillet, panel=None):
+    """
+    Given frame geometry (before merging into the panel) and board substrates
+    carrying tab annotations, shoot reverse tabs toward the frame and fillet
+    them. Returns the modified frame geometry.
+
+    If panel is provided, stores debug geometry (reverse tabs, raw frame) on it.
+    """
+    if panel is not None:
+        panel.debugRawFrame.append(frameGeometry)
+
+    if fillet == 0:
+        return frameGeometry
+
+    frameSubstrate = Substrate([])
+    frameSubstrate.union(frameGeometry)
+
+    tabs = []
+    for s in boardSubstrates:
+        for annotation in s.annotations:
+            if not isinstance(annotation, TabAnnotation):
+                continue
+            try:
+                reverseDir = (-annotation.direction[0], -annotation.direction[1])
+                t, _ = frameSubstrate.tab(
+                    annotation.origin, reverseDir, annotation.width,
+                    partitionLine=None, fillet=fillet)
+                if t is not None:
+                    tabs.append(t)
+            except (TabError, TabFilletError):
+                pass  # Tab doesn't reach this frame piece (e.g. board-to-board tab)
+
+    if panel is not None:
+        panel.debugReverseTabs.extend(tabs)
+
+    if tabs:
+        frameSubstrate.union(tabs)
+    return frameSubstrate.substrates
 
 def normalizePartitionLineOrientation(line):
     """
@@ -401,7 +528,7 @@ def maxTabCount(edgeLen, width, minDistance):
     c = 1 + (edgeLen - minDistance) // (minDistance + width)
     return max(0, int(c))
 
-def skipBackbones(backbones: List[LineString], skip: int,
+def skipBackbones(backbones: List[LineString], skip: int, first: int,
                   key: Callable[[LineString], int]) -> List[LineString]:
     """
     Given a list of backbones, get only every (skip + 1) other one. Treats
@@ -409,7 +536,7 @@ def skipBackbones(backbones: List[LineString], skip: int,
     """
     candidates = list(set(map(key, backbones)))
     candidates.sort()
-    active = set(itertools.islice(candidates, skip, None, skip + 1))
+    active = set(itertools.islice(candidates, first - 1, None, skip + 1))
     return [x for x in backbones if key(x) in active]
 
 def bakeTextVars(board: pcbnew.BOARD) -> None:
@@ -419,7 +546,20 @@ def bakeTextVars(board: pcbnew.BOARD) -> None:
     for drawing in board.GetDrawings():
         if not isinstance(drawing, pcbnew.PCB_TEXT):
             continue
-        drawing.SetText(drawing.GetShownText())
+        drawing.SetText(drawing.GetShownText(True))
+
+@dataclass
+class VCutSettings:
+    lineWidth: KiLength = fromMm(0.4)
+    textThickness: KiLength = fromMm(0.4)
+    textSize: KiLength = fromMm(2)
+    endProlongation: KiLength = fromMm(3)
+    textProlongation: KiLength = fromMm(3)
+    layer: Layer = Layer.Cmts_User
+    textTemplate: str = "V-CUT {pos_mm}"
+    textOffset: KiLength = fromMm(3)
+    clearance: KiLength = 0
+
 
 class Panel:
     """
@@ -438,6 +578,15 @@ class Panel:
         when boards are always associated with a project, you have to pass a
         name of the resulting file.
         """
+        self.errors: List[Tuple[KiPoint, str]] = []
+
+        if not panelFilename.endswith(".kicad_pcb"):
+            raise PanelError("Panel filename has to have .kicad_pcb suffix")
+
+        panelFileDirectory = os.path.dirname(panelFilename)
+        if panelFileDirectory and not os.path.isdir(panelFileDirectory):
+            raise PanelError(f"Output directory {panelFileDirectory} is not found")
+
         self.filename = panelFilename
         self.board = pcbnew.NewBoard(panelFilename)
         self.sourcePaths = set() # A set of all board files that were appended to the panel
@@ -447,23 +596,59 @@ class Panel:
         self.backboneLines = []
         self.hVCuts = set() # Keep V-cuts as numbers and append them just before saving
         self.vVCuts = set() # to make them truly span the whole panel
-        self.vCutLayer = Layer.Cmts_User
-        self.vCutClearance = 0
+        self.vCutSettings = VCutSettings()
         self.copperLayerCount = None
+        self.renderedMousebiteCounter = 0
         self.zonesToRefill = pcbnew.ZONES()
         self.pageSize: Union[None, str, Tuple[int, int]] = None
+        self.forwardTabs: List[Polygon] = []
+        self.backbonePieces: Optional[List[Polygon]] = None
+        self.debugReverseTabs: List[Polygon] = []
+        self.debugRawFrame: List[Union[Polygon, MultiPolygon]] = []
 
         self.annotationReader: AnnotationReader = AnnotationReader.getDefault()
         self.drcExclusions: List[DrcExclusion] = []
         # At the moment (KiCAD 6.0.6) has broken support for net classes.
         # Therefore we have to handle them separately
         self.newNetClasses: Dict[str, Any] = {}
+        self.netCLassPatterns: List[Dict[str, str]] = []
+        self.netClassAssignments: Dict[str, List[str]] = {}
+        self.customDRCRules: List[SExpr] = []
 
         # KiCAD allows to keep text variables for project. We keep a set of
         # dictionary of variables for each appended board.
         self.projectVars: List[Dict[str, str]] = []
 
-    def save(self, reconstructArcs: bool=False, refillAllZones: bool=False):
+        # We want to prolong dimensions of the panel by the size of fillet or
+        # chamfer, thus, we have to remember them
+        self.filletSize: Optional[KiLength] = None
+        self.chamferWidth: Optional[KiLength] = None
+        self.chamferHeight: Optional[KiLength] = None
+
+    def reportError(self, position: KiPoint, message: str) -> None:
+        """
+        Reports a non-fatal error. The error is marked and rendered to the panel
+        """
+        footprint = pcbnew.FootprintLoad(KIKIT_LIB, "Error")
+        footprint.SetPosition(position)
+        for x in footprint.GraphicalItems():
+            if not isinstance(x, pcbnew.PCB_TEXTBOX):
+                continue
+            text = x.GetText()
+            if text == "MESSAGE":
+                x.SetText(message)
+        self.board.Add(footprint)
+
+        self.errors.append((position, message))
+
+    def hasErrors(self) -> bool:
+        """
+        Report if panel has any non-fatal errors presents
+        """
+        return len(self.errors) > 0
+
+    def save(self, reconstructArcs: bool=False, refillAllZones: bool=False,
+             edgeWidth: KiLength=fromMm(0.1)):
         """
         Saves the panel to a file and makes the requested changes to the prl and
         pro files.
@@ -471,6 +656,12 @@ class Panel:
         panelEdges = self.boardSubstrate.serialize(reconstructArcs)
         boardsEdges = self._getRefillEdges(reconstructArcs)
 
+        for e in panelEdges:
+            e.SetWidth(edgeWidth)
+        for e in boardsEdges:
+            e.SetWidth(edgeWidth)
+
+        self._validateVCuts()
         vcuts = self._renderVCutH() + self._renderVCutV()
         keepouts = []
         for cut, clearanceArea in vcuts:
@@ -494,9 +685,6 @@ class Panel:
             originalZoneNames[newName] = zone.GetZoneName()
             zone.SetZoneName(newName)
         self.board.Save(self.filename)
-        if isV6():
-            self.makeLayersVisible() # as they are not in KiCAD 6
-            self.transferProjectSettings()
 
         # Remove cuts
         for cut, _ in vcuts:
@@ -518,7 +706,7 @@ class Panel:
             fillBoard.Remove(edge)
         for edge in panelEdges:
             fillBoard.Add(edge)
-        if self.vCutLayer == Layer.Edge_Cuts:
+        if self.vCutSettings.layer == Layer.Edge_Cuts:
             vcuts = self._renderVCutH() + self._renderVCutV()
             for cut, _ in vcuts:
                 fillBoard.Add(cut)
@@ -529,10 +717,21 @@ class Panel:
             if zName.startswith("KIKIT_zone_"):
                 zonesToRefill.append(zone)
                 zone.SetZoneName(originalZoneNames[zName])
-        fillerTool.Fill(zonesToRefill)
+        if len(zonesToRefill) > 0:
+            # Even if there are no zones to refill, the refill algorithm takes
+            # non-trivial time to compute, hence, skip it.
+            fillerTool.Fill(zonesToRefill)
 
         fillBoard.Save(self.filename)
+
+        # There are some properties of the board inaccessible from the Python
+        # API. Let's modify the project files directly. Note that this has to be
+        # done after the board is saved
         self._adjustPageSize()
+        self.makeLayersVisible() # as they are not in KiCAD 6
+        self.transferProjectSettings()
+        self.writeCustomDrcRules()
+
 
     def _getRefillEdges(self, reconstructArcs: bool):
         """
@@ -541,9 +740,9 @@ class Panel:
         """
         boardsEdges = list(chain(*[sub.serialize(reconstructArcs) for sub in self.substrates]))
 
-        surrounding = self.boardSubstrate.substrates.difference(
+        surrounding = self.boardSubstrate.substrates.simplify(fromMm(0.01)).difference(
             shapely.ops.unary_union(list(
-                sub.substrates.buffer(fromMm(0.2)) for sub in self.substrates)))
+                sub.substrates.buffer(fromMm(0.2)) for sub in self.substrates)).simplify(fromMm(0.01)))
         surroundingSubstrate = Substrate([])
         surroundingSubstrate.union(surrounding)
         boardsEdges += surroundingSubstrate.serialize()
@@ -566,23 +765,35 @@ class Panel:
             p = path
         return os.path.splitext(p)[0]+'.kicad_prl'
 
+    def getDruFilepath(self, path=None):
+        if path == None:
+            p = self.filename
+        else:
+            p = path
+        return os.path.splitext(p)[0]+'.kicad_dru'
+
     def makeLayersVisible(self):
         """
         Modify corresponding *.prl files so all the layers are visible by
         default
         """
-        assert isV6()
         try:
-            with open(self.getPrlFilepath()) as f:
+            with open(self.getPrlFilepath(), encoding="utf-8") as f:
                 # We use ordered dict, so we preserve the ordering of the keys and
                 # thus, formatting
                 prl = json.load(f, object_pairs_hook=OrderedDict)
             prl["board"]["visible_layers"] = "fffffff_ffffffff"
-            with open(self.getPrlFilepath(), "w") as f:
+            with open(self.getPrlFilepath(), "w", encoding="utf-8") as f:
                 json.dump(prl, f, indent=2)
         except IOError:
             # The PRL file is not always created, ignore it
             pass
+
+    def writeCustomDrcRules(self):
+        with open(self.getDruFilepath(), "w+", encoding="utf-8") as f:
+            f.write("(version 1)\n\n")
+            for r in self.customDRCRules:
+                f.write(str(r))
 
     def transferProjectSettings(self):
         """
@@ -593,8 +804,6 @@ class Panel:
         Also, transfers the list of net classes from the internal representation
         into the project file.
         """
-        assert isV6()
-
         if len(self.sourcePaths) > 1:
             raise RuntimeError("Merging of DRC rules of multiple boards is currently unsupported")
         if len(self.sourcePaths) == 0:
@@ -602,56 +811,156 @@ class Panel:
 
         sPath = list(self.sourcePaths)[0]
         try:
-            with open(self.getProFilepath(sPath)) as f:
+            with open(self.getProFilepath(sPath), encoding="utf-8") as f:
                 sourcePro = json.load(f)
         except (IOError, FileNotFoundError):
             # This means there is no original project file. Probably comes from
             # v5, thus there is nothing to transfer
             return
         try:
-            with open(self.getProFilepath()) as f:
+            with open(self.getProFilepath(), encoding="utf-8") as f:
                 currentPro = json.load(f, object_pairs_hook=OrderedDict)
             currentPro["board"]["design_settings"] = sourcePro["board"]["design_settings"]
             currentPro["board"]["design_settings"]["drc_exclusions"] = [
                 serializeExclusion(e) for e in self.drcExclusions]
+            currentPro["board"]["design_settings"]["rule_severities"] = sourcePro["board"]["design_settings"]["rule_severities"]
             currentPro["text_variables"] = sourcePro.get("text_variables", {})
 
             currentPro["net_settings"]["classes"] = sourcePro["net_settings"]["classes"]
             currentPro["net_settings"]["classes"] += [x.serialize() for x in self.newNetClasses.values()]
-            with open(self.getProFilepath(), "w") as f:
+            currentPro["net_settings"]["netclass_patterns"] = self.netCLassPatterns
+            currentPro["net_settings"]["netclass_assignments"] = self.netClassAssignments
+
+            with open(self.getProFilepath(), "w", encoding="utf-8") as f:
                 json.dump(currentPro, f, indent=2)
         except (KeyError, FileNotFoundError):
             # This means the source board has no DRC setting. Probably a board
             # without attached project
             pass
 
+    def _assignNetToClasses(self, nets: Iterable[str], patterns: List[Tuple[str, str]])\
+            -> Dict[str, Set[str]]:
+        def safeCompile(p):
+            try:
+                return re.compile(p)
+            except Exception:
+                return None
+
+        regexes = [
+            (netclass, safeCompile(pattern)) for netclass, pattern in patterns
+        ]
+
+        assignment: Dict[str, Set[str]] = {
+            netclass: set() for netclass, _ in patterns
+        }
+
+        for net in nets:
+            for netclass, pattern in patterns:
+                if fnmatch.fnmatch(net, pattern):
+                    assignment[netclass].add(net)
+            for netclass, regex in regexes:
+                if regex is not None and regex.match(net):
+                    assignment[netclass].add(net)
+
+        return assignment
+
     def _inheritNetClasses(self, board, netRenamer):
         """
-        KiCAD 6.0.6 has broken API for net classes. Therefore, we have to load
-        and save the net classes manually in the project file
+        KiCADhas broken API for net classes. Therefore, we have to load and save
+        the net classes manually in the project file.
+
+        KiCAD 6 uses the approach of explicitly listing all nets, KiCAD 7 uses
+        patterns instead. The code below tries to cover both cases in a
+        non-conflicting way.
         """
         proFilename = os.path.splitext(board.GetFileName())[0]+'.kicad_pro'
         try:
-            with open(proFilename) as f:
+            with open(proFilename, encoding="utf-8") as f:
                 project = json.load(f)
         except FileNotFoundError:
             # If the source board doesn't contain project, there's nothing to
             # inherit.
             return
+
+        boardNetsNames = collectNetNames(board)
+        netClassPatterns = [
+            (p["netclass"], p["pattern"])
+            for p in project["net_settings"].get("netclass_patterns", [])
+        ]
+        netAssignment = self._assignNetToClasses(boardNetsNames, netClassPatterns)
+
         seenNets = set()
         for c in project["net_settings"]["classes"]:
+            origName = c["name"]
             c["name"] = netRenamer(c["name"])
             nc = NetClass(c)
-            for net in nc.originalNets:
+            for net in chain(nc.originalNets, netAssignment.get(origName, [])):
                 seenNets.add(net)
                 nc.addNet(netRenamer(net))
             self.newNetClasses[nc.name] = nc
+
         defaultNetClass = self.newNetClasses[netRenamer("Default")]
-        for name in collectNetNames(board):
+        for name in boardNetsNames:
             if name in seenNets:
                 continue
             defaultNetClass.addNet(netRenamer(name))
 
+        for net in defaultNetClass.nets:
+            self.netCLassPatterns.append({
+                "netclass": defaultNetClass.name,
+                "pattern": net
+            })
+        for netclass, pattern in netClassPatterns:
+            self.netCLassPatterns.append({
+                "netclass": netRenamer(netclass),
+                "pattern": netRenamer(pattern)
+            })
+
+        for net, netclasses in (project["net_settings"].get("netclass_assignments") or {}).items():
+            self.netClassAssignments[netRenamer(net)] = [netRenamer(nc) for nc in netclasses]
+
+    def _inheriCustomDrcRules(self, board, netRenamer):
+        """
+        KiCADhas has no API for custom DRC rules, so we read the source files
+        instead.
+
+        The inheritance works as follows:
+        - we rename each rule via net renamer
+        - if the rule contains condition, we identify boolean operations equals
+          and not equals for net names and net classes and rename the nets
+        """
+        druFilename = os.path.splitext(board.GetFileName())[0]+'.kicad_dru'
+        try:
+            if os.stat(druFilename).st_size == 0:
+                # If the source board doesn't contain DRU files, there's nothing to
+                # inherit.
+                return
+            with open(druFilename, encoding="utf-8") as f:
+                rules = parseSexprListF(f)
+        except FileNotFoundError:
+            # If the source board doesn't contain DRU files, there's nothing to
+            # inherit.
+            return
+
+        # Beware: "A . HASnetCLASS ( 'foo' )" is a syntactically valid condition in DRU files.
+        # Therefore, we must be as tolerant to spaces and case as the KiCad DRU parser,
+        # so that we catch all rules that might be in use.
+        conditionRegex = re.compile(r"([AB]\s*\.\s*(?i:(?:NetClass|NetName)\s*[=!]=|(?:hasNetclass|hasExactNetclass|inDiffPair)\s*\()\s*)'(.*?)'")
+
+        for rule in rules:
+            if isElement("version")(rule):
+                continue
+            elif isElement("rule")(rule):
+                # Rename rule
+                rule.items[1].value = netRenamer(rule.items[1].value)
+                for clause in rule.items[2:]:
+                    if isElement("condition")(clause):
+                        # Rename net classes and names in the condition
+                        clause.items[1].value = conditionRegex.sub(
+                            lambda m: f"{m.group(1)}'{netRenamer(m.group(2))}'", clause.items[1].value)
+                self.customDRCRules.append(rule)
+            else:
+                raise RuntimeError(f"Unkwnown custom DRC rule {rule}")
 
     def _adjustPageSize(self) -> None:
         """
@@ -661,7 +970,7 @@ class Panel:
         """
         if self.pageSize is None:
             return
-        with open(self.filename, "r") as f:
+        with open(self.filename, "r", encoding="utf-8") as f:
             tree = parseSexprF(f, limit=10) # Introduce limit to speed up parsing
         # Find paper property
         paperExpr = None
@@ -690,7 +999,7 @@ class Panel:
                 Atom(str(pageSize[1]), " "),
             ]
 
-        with open(self.filename, "w") as f:
+        with open(self.filename, "w", encoding="utf-8") as f:
             f.write(str(tree))
 
 
@@ -707,11 +1016,8 @@ class Panel:
         """
         Set design settings
         """
-        if isV6():
-            d = self.board.GetDesignSettings()
-            d.CloneFrom(designSettings)
-        else:
-            self.board.SetDesignSettings(designSettings)
+        d = self.board.GetDesignSettings()
+        d.CloneFrom(designSettings)
 
     def inheritProperties(self, board):
         """
@@ -728,6 +1034,14 @@ class Panel:
         if not isinstance(board, pcbnew.BOARD):
             board = pcbnew.LoadBoard(board)
         self.board.SetPageSettings(board.GetPageSettings())
+        self.pageSize = None
+
+        # What follows is a hack as KiCAD has no API for page access. Therefore,
+        # we have to read out the page size from the source board and save it so
+        # we can recover it.
+        with open(board.GetFileName(), "r", encoding="utf-8") as f:
+            tree = parseSexprF(f, limit=10) # Introduce limit to speed up parsing
+        self._inheritedPageDimensions = getPageDimensionsFromAst(tree)
 
     def setPageSize(self, size: Union[str, Tuple[int, int]] ) -> None:
         """
@@ -737,6 +1051,23 @@ class Panel:
             if size not in PAPER_SIZES:
                 raise RuntimeError(f"Unknown paper size: {size}")
         self.pageSize = size
+
+    def getPageDimensions(self) -> Tuple[KiLength, KiLength]:
+        """
+        Get page size in KiCAD units for the current panel
+        """
+        if self.pageSize is None:
+            return self._inheritedPageDimensions
+        if isinstance(self.pageSize, tuple):
+            return self.pageSize
+        if isinstance(self.pageSize, str):
+            if self.pageSize.endswith("-portrait"):
+                # Portrait
+                pageSize = PAPER_DIMENSIONS[self.pageSize.split("-")[0]]
+                return pageSize[1], pageSize[0]
+            else:
+                return PAPER_DIMENSIONS[self.pageSize]
+        raise RuntimeError("Unknown page dimension - this is probably a bug and you should report it.")
 
     def setProperties(self, properties):
         """
@@ -758,16 +1089,21 @@ class Panel:
         """
         self.board.SetTitleBlock(titleBlock)
 
-    def appendBoard(self, filename, destination, sourceArea=None,
-                    origin=Origin.Center, rotationAngle=0, shrink=False,
-                    tolerance=0, bufferOutline=fromMm(0.001), netRenamer=None,
-                    refRenamer=None, inheritDrc=True, interpretAnnotations=True,
-                    bakeText=False):
+    def appendBoard(self, filename: Union[str, Path], destination: VECTOR2I,
+                    sourceArea: Optional[BOX2I] = None,
+                    origin: Origin = Origin.Center,
+                    rotationAngle: KiAngle = fromDegrees(0),
+                    shrink: bool = False, tolerance: KiLength = 0,
+                    bufferOutline: KiLength = fromMm(0.001),
+                    netRenamer: Optional[Callable[[int, str], str]] = None,
+                    refRenamer: Optional[Callable[[int, str], str]] = None,
+                    inheritDrc: bool = True, interpretAnnotations: bool=True,
+                    bakeText: bool = False, bakeRef: bool = False):
         """
         Appends a board to the panel.
 
-        The sourceArea (wxRect) of the board specified by filename is extracted
-        and placed at destination (wxPoint). The source area (wxRect) can be
+        The sourceArea (BOX2I) of the board specified by filename is extracted
+        and placed at destination (VECTOR2I). The source area (BOX2I) can be
         auto detected if it is not provided. Only board items which fit entirely
         into the source area are selected. You can also specify rotation. Both
         translation and rotation origin are specified by origin. Origin
@@ -780,17 +1116,26 @@ class Panel:
 
         You can also specify functions which will rename the net and ref names.
         By default, nets are renamed to "Board_{n}-{orig}", refs are unchanged.
-        The renamers are given board seq number and original name.
+        The renamers are given board seq number and original name. The bakeRef
+        flag allows you to keep the old references on the silkscreen when
+        renaming them.
 
         You can also decide whether you would like to inherit design rules from
         this boards or not.
 
         Similarly, you can substitute variables in the text via bakeText.
 
-        Returns bounding box (wxRect) of the extracted area placed at the
+        Returns bounding box (BOX2I) of the extracted area placed at the
         destination and the extracted substrate of the board.
         """
-        board = LoadBoard(filename)
+        # Since we want to follow KiCAD's new API, we require angles to be given
+        # as EDA_ANGLE. However, there might be old scripts that will pass a
+        # number.
+        if not isinstance(rotationAngle, EDA_ANGLE):
+            raise RuntimeError("Board rotation has to be passed as EDA_ANGLE, not a number")
+
+
+        board = LoadBoard(str(filename))
         if inheritDrc:
             self.sourcePaths.add(filename)
         if bakeText:
@@ -806,14 +1151,18 @@ class Panel:
                                  f"thickness ({toMm(thickness)} mm) differs from " \
                                  f"thickness of the panel ({toMm(panelThickness)}) mm")
         self.inheritCopperLayers(board)
+        self.inheritEnabledLayers(board)
 
         if not sourceArea:
             sourceArea = findBoardBoundingBox(board)
         elif shrink:
             sourceArea = findBoardBoundingBox(board, sourceArea)
-        enlargedSourceArea = expandRect(sourceArea, tolerance)
+        edgeMaxWidth = max(
+            (e.GetWidth() for e in collectEdges(board, Layer.Edge_Cuts)),
+            default=0)
+        enlargedSourceArea = expandRect(sourceArea, tolerance + edgeMaxWidth)
         originPoint = getOriginCoord(origin, sourceArea)
-        translation = wxPoint(destination[0] - originPoint[0],
+        translation = VECTOR2I(destination[0] - originPoint[0],
                               destination[1] - originPoint[1])
 
         if netRenamer is None:
@@ -821,17 +1170,17 @@ class Panel:
         bId = len(self.substrates)
         netRenamerFn = lambda x: netRenamer(bId, x)
 
-        if isV6():
-            self._inheritNetClasses(board, netRenamerFn)
+        self._inheritNetClasses(board, netRenamerFn)
+        self._inheriCustomDrcRules(board, netRenamerFn)
 
         renameNets(board, netRenamerFn)
         if refRenamer is not None:
-            renameRefs(board, lambda x: refRenamer(len(self.substrates), x))
+            renameRefs(board, lambda x: refRenamer(len(self.substrates), x), bakeRef)
 
         drawings = collectItems(board.GetDrawings(), enlargedSourceArea)
         footprints = collectFootprints(board.GetFootprints(), enlargedSourceArea)
         tracks = collectItems(board.GetTracks(), enlargedSourceArea)
-        zones = collectItems(board.Zones(), enlargedSourceArea)
+        zones = collectZones(board.Zones(), enlargedSourceArea)
 
         itemMapping: Dict[str, str] = {} # string KIID to string KIID
         def yieldMapping(old: str, new: str) -> None:
@@ -846,10 +1195,11 @@ class Panel:
             # the attribute must be first removed without changing the
             # orientation of the text.
             for item in (*footprint.GraphicalItems(), footprint.Value(), footprint.Reference()):
-                if isinstance(item, pcbnew.FP_TEXT) and item.IsKeepUpright():
+                if isinstance(item, pcbnew.PCB_FIELD) and item.IsKeepUpright():
                     actualOrientation = item.GetDrawRotation()
                     item.SetKeepUpright(False)
-                    item.SetTextAngle(actualOrientation - footprint.GetOrientation())
+                    alteredOrientation = item.GetDrawRotation()
+                    item.SetTextAngle(item.GetTextAngle() + (alteredOrientation - actualOrientation))
             footprint.Rotate(originPoint, rotationAngle)
             footprint.Move(translation)
             edges += removeCutsFromFootprint(footprint)
@@ -861,10 +1211,6 @@ class Panel:
             track.Rotate(originPoint, rotationAngle)
             track.Move(translation)
             appendItem(self.board, track, yieldMapping)
-        for zone in zones:
-            zone.Rotate(originPoint, rotationAngle)
-            zone.Move(translation)
-            appendItem(self.board, zone, yieldMapping)
         for netId in board.GetNetInfo().NetsByNetcode():
             self.board.Add(board.GetNetInfo().GetNetItem(netId))
 
@@ -889,27 +1235,31 @@ class Panel:
             self.substrates[-1].annotations = annotations
         except substrate.PositionError as e:
             point = undoTransformation(e.point, rotationAngle, originPoint, translation)
-            raise substrate.PositionError(filename + ": " + e.origMessage, point)
+            raise substrate.PositionError(f"{filename}: {e.origMessage}", point)
         for drawing in otherDrawings:
             appendItem(self.board, drawing, yieldMapping)
+        for zone in zones:
+            zone.Rotate(originPoint, rotationAngle)
+            zone.Move(translation)
+            cropZoneByPolygon(zone, s.exterior())
+            appendItem(self.board, zone, yieldMapping)
 
-        if isV6():
-            try:
-                exclusions = readBoardDrcExclusions(board)
-                for drcE in exclusions:
-                    try:
-                        newObjects = [self.board.GetItem(pcbnew.KIID(itemMapping[x.m_Uuid.AsString()])) for x in drcE.objects]
-                        assert all(x is not None for x in newObjects)
-                        newPosition = doTransformation(drcE.position, rotationAngle, originPoint, translation)
-                        self.drcExclusions.append(DrcExclusion(
-                            drcE.type,
-                            newPosition,
-                            newObjects
-                        ))
-                    except KeyError as e:
-                        continue # We cannot handle DRC exclusions with board edges
-            except FileNotFoundError:
-                pass # Ignore boards without a project
+        try:
+            exclusions = readBoardDrcExclusions(board)
+            for drcE in exclusions:
+                try:
+                    newObjects = [resolveItem(self.board, pcbnew.KIID(itemMapping[x.m_Uuid.AsString()])) for x in drcE.objects]
+                    assert all(x is not None for x in newObjects)
+                    newPosition = doTransformation(drcE.position, rotationAngle, originPoint, translation)
+                    self.drcExclusions.append(DrcExclusion(
+                        drcE.type,
+                        newPosition,
+                        newObjects
+                    ))
+                except KeyError as e:
+                    continue # We cannot handle DRC exclusions with board edges
+        except FileNotFoundError:
+            pass # Ignore boards without a project
 
         self.projectVars.append(self._readProjectVariables(board))
 
@@ -927,9 +1277,13 @@ class Panel:
 
     def appendSubstrate(self, substrate: ToPolygonGeometry) -> None:
         """
-        Append a piece of substrate or a list of pieces to the panel. Substrate
-        can be either wxRect or Shapely polygon. Newly appended corners can be
-        rounded by specifying non-zero filletRadius.
+        Append a piece of substrate to the panel's merged boardSubstrate.
+        Substrate can be either BOX2I or Shapely polygon.
+
+        Note: this only adds material to boardSubstrate (the panel outline).
+        It does not add to the substrates list used for partition lines and
+        tab generation. To influence tab placement, pass the substrate as a
+        boundary substrate to buildPartitionLineFromBB instead.
         """
         polygon = toPolygon(substrate)
         self.boardSubstrate.union(polygon)
@@ -964,89 +1318,111 @@ class Panel:
         """
         self.vVCuts.add(pos)
 
-    def setVCutLayer(self, layer):
-        """
-        Set layer on which the V-Cuts will be rendered
-        """
-        self.vCutLayer = layer
-
-    def setVCutClearance(self, clearance):
-        """
-        Set V-cut clearance
-        """
-        self.vCutClearance = clearance
-
-    def _setVCutSegmentStyle(self, segment, layer):
+    def _setVCutSegmentStyle(self, segment):
         segment.SetShape(STROKE_T.S_SEGMENT)
-        segment.SetLayer(layer)
-        segment.SetWidth(fromMm(0.4))
+        self._ensureLayerEnabled(self.vCutSettings.layer)
+        segment.SetLayer(self.vCutSettings.layer)
+        segment.SetWidth(self.vCutSettings.lineWidth)
 
-    def _setVCutLabelStyle(self, label, layer):
-        label.SetText("V-CUT")
-        label.SetLayer(layer)
-        label.SetTextThickness(fromMm(0.4))
-        label.SetTextSize(pcbnew.wxSizeMM(2, 2))
+    def _setVCutLabelStyle(self, label, origin, position):
+        variables = {
+            "pos_mm": f"{(position - origin) / mm:.2f} mm",
+            "pos_inv_mm": f"{(origin - position) / mm:.2f} mm",
+            "pos_inch": f"{(position - origin) / inch:.3f} mm",
+            "pos_inv_inch": f"{(origin - position) / inch:.3f} mm",
+        }
+        label.SetText(self.vCutSettings.textTemplate.format(**variables))
+        self._ensureLayerEnabled(self.vCutSettings.layer)
+        label.SetLayer(self.vCutSettings.layer)
+        label.SetTextThickness(self.vCutSettings.textThickness)
+        label.SetTextSize(toKiCADPoint((self.vCutSettings.textSize, self.vCutSettings.textSize)))
         label.SetHorizJustify(EDA_TEXT_HJUSTIFY_T.GR_TEXT_HJUSTIFY_LEFT)
+
+    def _validateVCuts(self, tolerance=fromMm(1)):
+        """
+        Validates V-cuts for cuttitng the PCBs. Renders the violations into the
+        PCB as a side effect.
+        """
+        if len(self.hVCuts) == 0 and len(self.vVCuts) == 0:
+            return
+
+        collisionPolygons = shapely.ops.unary_union([x.substrates.buffer(-tolerance) for x in self.substrates])
+        minx, miny, maxx, maxy = self.panelBBox()
+
+        lines = \
+            [LineString([(minx, y), (maxx, y)]) for y in self.hVCuts] + \
+            [LineString([(x, miny), (x, maxy)]) for x in self.vVCuts]
+
+        error_message = "V-Cut cuts the original PCBs. You should:\n"
+        error_message += "- either reconsider your tab placement,\n"
+        error_message += "- or use different cut type – e.g., mouse bites."
+        for line in lines:
+            for geom in listGeometries(collisionPolygons.intersection(line)):
+                if geom.is_empty:
+                    continue
+                annotationPos = sorted(geom.coords, key=lambda p: -p[1])[0]
+                self._renderLines([geom], Layer.Margin)
+                self.reportError(toKiCADPoint(annotationPos), error_message)
 
     def _renderVCutV(self):
         """ return list of PCB_SHAPE V-Cuts """
         bBox = self.boardSubstrate.boundingBox()
-        minY, maxY = bBox.GetY() - fromMm(3), bBox.GetY() + bBox.GetHeight() + fromMm(3)
+        minY, maxY = bBox.GetY() - self.vCutSettings.textProlongation, bBox.GetY() + bBox.GetHeight() + self.vCutSettings.endProlongation
         segments = []
         for cut in self.vVCuts:
             segment = pcbnew.PCB_SHAPE()
-            self._setVCutSegmentStyle(segment, self.vCutLayer)
-            segment.SetStart(pcbnew.wxPoint(cut, minY))
-            segment.SetEnd(pcbnew.wxPoint(cut, maxY))
+            self._setVCutSegmentStyle(segment)
+            segment.SetStart(toKiCADPoint((cut, minY)))
+            segment.SetEnd(toKiCADPoint((cut, maxY)))
 
             keepout = None
-            if self.vCutClearance != 0:
+            if self.vCutSettings.clearance != 0:
                 keepout = shapely.geometry.box(
-                    cut - self.vCutClearance / 2,
+                    cut - self.vCutSettings.clearance / 2,
                     bBox.GetY(),
-                    cut + self.vCutClearance / 2,
+                    cut + self.vCutSettings.clearance / 2,
                     bBox.GetY() + bBox.GetHeight())
             segments.append((segment, keepout))
 
             label = pcbnew.PCB_TEXT(segment)
-            self._setVCutLabelStyle(label, self.vCutLayer)
-            label.SetPosition(wxPoint(cut, minY - fromMm(3)))
-            label.SetTextAngle(900)
+            self._setVCutLabelStyle(label, self.getAuxiliaryOrigin()[0], cut)
+            label.SetPosition(toKiCADPoint((cut, minY - self.vCutSettings.textOffset)))
+            label.SetTextAngle(fromDegrees(90))
             segments.append((label, None))
         return segments
 
     def _renderVCutH(self):
         """ return list of PCB_SHAPE V-Cuts """
         bBox = self.boardSubstrate.boundingBox()
-        minX, maxX = bBox.GetX() - fromMm(3), bBox.GetX() + bBox.GetWidth() + fromMm(3)
+        minX, maxX = bBox.GetX() - self.vCutSettings.endProlongation, bBox.GetX() + bBox.GetWidth() + self.vCutSettings.textProlongation
         segments = []
         for cut in self.hVCuts:
             segment = pcbnew.PCB_SHAPE()
-            self._setVCutSegmentStyle(segment, self.vCutLayer)
-            segment.SetStart(pcbnew.wxPoint(minX, cut))
-            segment.SetEnd(pcbnew.wxPoint(maxX, cut))
+            self._setVCutSegmentStyle(segment)
+            segment.SetStart(toKiCADPoint((minX, cut)))
+            segment.SetEnd(toKiCADPoint((maxX, cut)))
 
             keepout = None
-            if self.vCutClearance != 0:
+            if self.vCutSettings.clearance != 0:
                 keepout = shapely.geometry.box(
                     bBox.GetX(),
-                    cut - self.vCutClearance / 2,
+                    cut - self.vCutSettings.clearance / 2,
                     bBox.GetX() + bBox.GetWidth(),
-                    cut + self.vCutClearance / 2)
+                    cut + self.vCutSettings.clearance / 2)
             segments.append((segment, keepout))
 
 
             label = pcbnew.PCB_TEXT(segment)
-            self._setVCutLabelStyle(label, self.vCutLayer)
-            label.SetPosition(wxPoint(maxX + fromMm(3), cut))
+            self._setVCutLabelStyle(label, self.getAuxiliaryOrigin()[1], cut)
+            label.SetPosition(toKiCADPoint((maxX + self.vCutSettings.textOffset, cut)))
             segments.append((label, None))
         return segments
 
-    def makeGrid(self, boardfile: str, sourceArea: wxRect, rows: int, cols: int,
-                 destination: wxPoint, placer: GridPlacerBase,
-                 rotation: KiAngle=0, netRenamePattern: str="Board_{n}-{orig}",
+    def makeGrid(self, boardfile: str, sourceArea: BOX2I, rows: int, cols: int,
+                 destination: VECTOR2I, placer: GridPlacerBase,
+                 rotation: KiAngle=fromDegrees(0), netRenamePattern: str="Board_{n}-{orig}",
                  refRenamePattern: str="Board_{n}-{orig}", tolerance: KiLength=0,
-                 bakeText: bool=False) \
+                 bakeText: bool=False, bakeRef: bool=False) \
                      -> List[Substrate]:
         """
         Place the given board in a grid pattern with given spacing. The board
@@ -1067,7 +1443,7 @@ class Panel:
         cols - the number of boards to place in the horizontal direction
 
         destination - the center coordinates of the first board in the grid (for
-        example, wxPointMM(100,50))
+        example, VECTOR2I(100 * mm, 50 * mm))
 
         rotation - the rotation angle to be applied to the source board before
         placing it
@@ -1104,6 +1480,8 @@ class Panel:
         Returns a list of the placed substrates. You can use these to generate
         tabs, frames, backbones, etc.
         """
+        if not isinstance(rotation, EDA_ANGLE):
+            raise RuntimeError(f"Rotation values have to be passed as `EDA_ANGLE` not {type(rotation)}")
         substrateCount = len(self.substrates)
         netRenamer = lambda x, y: netRenamePattern.format(n=x, orig=y)
         refRenamer = lambda x, y: refRenamePattern.format(n=x, orig=y)
@@ -1117,14 +1495,15 @@ class Panel:
                 boardfile, dest, sourceArea=sourceArea,
                 tolerance=tolerance, origin=Origin.Center,
                 rotationAngle=boardRotation, netRenamer=netRenamer,
-                refRenamer=refRenamer, bakeText=bakeText)
+                refRenamer=refRenamer, bakeText=bakeText, bakeRef=bakeRef)
             if not topLeftSize:
                 topLeftSize = boardSize
 
         return self.substrates[substrateCount:]
 
-    def makeFrame(self, width: KiLength, hspace: KiLength, vspace: KiLength,
-                  minWidth: KiLength=0, minHeight: KiLength=0) \
+    def makeFrame(self, widthH: KiLength, widthV: KiLength, hspace: KiLength,
+                  vspace: KiLength, minWidth: KiLength = 0, minHeight: KiLength = 0,
+                  maxWidth: Optional[KiLength] = None, maxHeight: Optional[KiLength] = None) \
                      -> Tuple[Iterable[LineString], Iterable[LineString]]:
         """
         Build a frame around the boards. Specify width and spacing between the
@@ -1133,7 +1512,8 @@ class Panel:
 
         Parameters:
 
-        width - width of substrate around board outlines
+        widthH, WidthV - width of substrate around board outlines - horizontal
+        and vertial direction
 
         slotwidth - width of milled-out perimeter around board outline
 
@@ -1145,9 +1525,23 @@ class Panel:
 
         minHeight - if the panel doesn't meet this height, it is extended
 
+        maxWidth - if the panel doesn't meet this width, error is set and marked
+
+        maxHeight - if the panel doesn't meet this height, error is set and
+        marked
         """
         frameInnerRect = expandRect(shpBoxToRect(self.boardsBBox()), hspace, vspace)
-        frameOuterRect = expandRect(frameInnerRect, width)
+        frameOuterRect = expandRect(frameInnerRect, widthH, widthV)
+
+        sizeErrors = []
+        if maxWidth is not None and frameOuterRect.GetWidth() > maxWidth:
+            sizeErrors.append(f"Panel width {frameOuterRect.GetWidth() / units.mm} mm exceeds the limit {maxWidth / units.mm} mm")
+        if maxHeight is not None and frameOuterRect.GetHeight() > maxHeight:
+            sizeErrors.append(f"Panel height {frameOuterRect.GetHeight() / units.mm} mm exceeds the limit {maxHeight / units.mm} mm")
+        if len(sizeErrors) > 0:
+            self.reportError(toKiCADPoint(frameOuterRect.GetEnd()),
+                             "Panel doesn't meet size constraints:\n" + "\n".join(f"- {x}" for x in sizeErrors))
+
         if frameOuterRect.GetWidth() < minWidth:
             diff = minWidth - frameOuterRect.GetWidth()
             frameOuterRect.SetX(frameOuterRect.GetX() - diff // 2)
@@ -1168,16 +1562,18 @@ class Panel:
         frameCutsH = self.makeFrameCutsH(innerArea, frameInnerRect, frameOuterRect)
         return frameCutsV, frameCutsH
 
-    def makeTightFrame(self, width: KiLength, slotwidth: KiLength,
+    def makeTightFrame(self, widthH: KiLength, widthV: KiLength, slotwidth: KiLength,
                       hspace: KiLength, vspace: KiLength,  minWidth: KiLength=0,
-                      minHeight: KiLength=0) -> None:
+                      minHeight: KiLength=0, maxWidth: Optional[KiLength] = None,
+                      maxHeight: Optional[KiLength] = None) -> None:
         """
-        Build a full frame with board perimeter milled out.
-        Add your boards to the panel first using appendBoard or makeGrid.
+        Build a full frame with board perimeter milled out. Add your boards to
+        the panel first using appendBoard or makeGrid.
 
         Parameters:
 
-        width - width of substrate around board outlines
+        widthH, widthV - width of substrate around board outlines - horizontal
+        and verital size.
 
         slotwidth - width of milled-out perimeter around board outline
 
@@ -1189,38 +1585,104 @@ class Panel:
 
         minHeight - if the panel doesn't meet this height, it is extended
 
+        maxWidth - if the panel doesn't meet this width, error is set
+
+        maxHeight - if the panel doesn't meet this height, error is set
         """
-        self.makeFrame(width, hspace, vspace, minWidth, minHeight)
+        self.makeFrame(widthH, widthV, hspace, vspace, minWidth, minHeight, maxWidth, maxHeight)
         boardSlot = GeometryCollection()
         for s in self.substrates:
             boardSlot = boardSlot.union(s.exterior())
-        boardSlot = boardSlot.buffer(slotwidth)
+        boardSlot = boardSlot.buffer(slotwidth, join_style="mitre")
         frameBody = box(*self.boardSubstrate.bounds()).difference(boardSlot)
         self.appendSubstrate(frameBody)
 
-    def makeRailsTb(self, thickness: KiLength, minHeight: KiLength=0):
+    def makeRailsTb(self, thickness: KiLength, minHeight: KiLength = 0,
+                    maxHeight: Optional[KiLength] = None,
+                    minWidth: KiLength = 0,
+                    maxWidth: Optional[KiLength] = None,
+                    vspace: Optional[KiLength] = None) -> None:
         """
         Adds a rail to top and bottom. You can specify minimal height the panel
-        has to feature.
+        has to feature. You can also specify maximal height of the panel. If the
+        height would be exceeded, error is set. You can also specify minimal and
+        maximal width to extend the rails beyond the board area.
+
+        If vspace is specified, the rails are placed at exact vspace distance
+        from the board bounding box (using boardsBBox). If vspace is None, the
+        rails are placed flush against the panel bounding box (legacy behavior).
         """
-        minx, miny, maxx, maxy = self.panelBBox()
-        if maxy - miny + 2 * thickness < minHeight:
-            thickness = (minHeight - maxy + miny) // 2
-        topRail = box(minx, maxy, maxx, maxy + thickness)
-        bottomRail = box(minx, miny, maxx, miny - thickness)
+        if vspace is not None:
+            minx, miny, maxx, maxy = self.boardsBBox()
+            height = maxy - miny + 2 * (thickness + vspace)
+            if maxHeight is not None and height > maxHeight:
+                self.reportError(toKiCADPoint((maxx, maxy)), f"Panel height {height / units.mm} mm exceeds the limit {maxHeight / units.mm} mm")
+            if height < minHeight:
+                thickness = (minHeight - maxy + miny) // 2 - vspace
+            topYInner, topYOuter = maxy + vspace, maxy + vspace + thickness
+            botYInner, botYOuter = miny - vspace, miny - vspace - thickness
+        else:
+            minx, miny, maxx, maxy = self.panelBBox()
+            height = maxy - miny + 2 * thickness
+            if maxHeight is not None and height > maxHeight:
+                self.reportError(toKiCADPoint((maxx, maxy)), f"Panel height {height / units.mm} mm exceeds the limit {maxHeight / units.mm} mm")
+            if height < minHeight:
+                thickness = (minHeight - maxy + miny) // 2
+            topYInner, topYOuter = maxy, maxy + thickness
+            botYInner, botYOuter = miny, miny - thickness
+        width = maxx - minx
+        if maxWidth is not None and width > maxWidth:
+            self.reportError(toKiCADPoint((maxx, maxy)), f"Panel width {width / units.mm} mm exceeds the limit {maxWidth / units.mm} mm")
+        if width < minWidth:
+            diff = minWidth - width
+            minx -= diff // 2
+            maxx += diff - diff // 2
+        topRail = box(minx, topYInner, maxx, topYOuter)
+        bottomRail = box(minx, botYInner, maxx, botYOuter)
         self.appendSubstrate(topRail)
         self.appendSubstrate(bottomRail)
 
-    def makeRailsLr(self, thickness: KiLength, minWidth: KiLength=0):
+    def makeRailsLr(self, thickness: KiLength, minWidth: KiLength = 0,
+                    maxWidth: Optional[KiLength] = None,
+                    minHeight: KiLength = 0,
+                    maxHeight: Optional[KiLength] = None,
+                    hspace: Optional[KiLength] = None) -> None:
         """
         Adds a rail to left and right. You can specify minimal width the panel
-        has to feature.
+        has to feature. You can also specify minimal and maximal height to
+        extend the rails beyond the board area.
+
+        If hspace is specified, the rails are placed at exact hspace distance
+        from the board bounding box (using boardsBBox). If hspace is None, the
+        rails are placed flush against the panel bounding box (legacy behavior).
         """
-        minx, miny, maxx, maxy = self.panelBBox()
-        if maxx - minx + 2 * thickness < minWidth:
-            thickness = (minWidth - maxx + minx) // 2
-        leftRail = box(minx - thickness, miny, minx, maxy)
-        rightRail = box(maxx, miny, maxx + thickness, maxy)
+        if hspace is not None:
+            minx, miny, maxx, maxy = self.boardsBBox()
+            width = maxx - minx + 2 * (thickness + hspace)
+            if maxWidth is not None and width > maxWidth:
+                self.reportError(toKiCADPoint((maxx, maxy)), f"Panel width {width / units.mm} mm exceeds the limit {maxWidth / units.mm} mm")
+            if width < minWidth:
+                thickness = (minWidth - maxx + minx) // 2 - hspace
+            leftXOuter, leftXInner = minx - hspace - thickness, minx - hspace
+            rightXInner, rightXOuter = maxx + hspace, maxx + hspace + thickness
+        else:
+            minx, miny, maxx, maxy = self.panelBBox()
+            width = maxx - minx + 2 * thickness
+            if maxWidth is not None and width > maxWidth:
+                self.reportError(toKiCADPoint((maxx, maxy)), f"Panel width {width / units.mm} mm exceeds the limit {maxWidth / units.mm} mm")
+            if width < minWidth:
+                thickness = (minWidth - maxx + minx) // 2
+            leftXOuter, leftXInner = minx - thickness, minx
+            rightXInner, rightXOuter = maxx, maxx + thickness
+        height = maxy - miny
+        if maxHeight is not None and height > maxHeight:
+            self.reportError(toKiCADPoint((maxx, maxy)), f"Panel height {height / units.mm} mm exceeds the limit {maxHeight / units.mm} mm")
+        if height < minHeight:
+            diff = minHeight - height
+            miny -= diff // 2
+            maxy += diff - diff // 2
+        leftRail = box(leftXOuter, miny, leftXInner, maxy)
+        rightRail = box(rightXInner, miny, rightXOuter, maxy)
         self.appendSubstrate(leftRail)
         self.appendSubstrate(rightRail)
 
@@ -1256,12 +1718,19 @@ class Panel:
         """
         Take a list of lines to cut and performs V-CUTS. When boundCurves is
         set, approximate curved cuts by a line from the first and last point.
-        Otherwise, raise an exception.
+        Otherwise, make an approximate cut and report error.
         """
         for cut in cuts:
             if len(cut.simplify(SHP_EPSILON).coords) > 2 and not boundCurves:
-                raise RuntimeError("Cannot V-Cut a curve")
-            cut = cut.parallel_offset(offset, "left")
+                message = "Cannot V-Cut a curve or a line that is either not horizontal or vertical.\n"
+                message += "Possible cause might be:\n"
+                message += "- your tabs hit a curved boundary of your PCB,\n"
+                message += "- your vertical or horizontal PCB edges are not precisely vertical or horizontal.\n"
+                message += "Modify the design or accept curve approximation via V-cuts."
+                self._renderLines([cut], Layer.Margin)
+                self.reportError(toKiCADPoint(cut.coords[0]), message)
+                continue
+            cut = cut.simplify(1).parallel_offset(offset, "left")
             start = roundPoint(cut.coords[0])
             end = roundPoint(cut.coords[-1])
             if start.x == end.x or (abs(start.x - end.x) <= fromMm(0.5) and boundCurves):
@@ -1269,7 +1738,15 @@ class Panel:
             elif start.y == end.y or (abs(start.y - end.y) <= fromMm(0.5) and boundCurves):
                 self.addVCutH((start.y + end.y) / 2)
             else:
-                raise RuntimeError("Cannot perform V-Cut which is not horizontal or vertical")
+                description = f"[{toMm(start.x)}, {toMm(start.y)}] -> [{toMm(end.x)}, {toMm(end.y)}]"
+                message = f"Cannot perform V-Cut which is not horizontal or vertical ({description}).\n"
+                message += "Possible cause might be:\n"
+                message += "- check that intended edges are truly horizonal or vertical\n"
+                message += "- check your tab placement if it as expected\n"
+                message += "You can use layer style of cuts to see them and validate them."
+                self._renderLines([cut], Layer.Margin)
+                self.reportError(toKiCADPoint(cut.coords[0]), message)
+                continue
 
     def makeMouseBites(self, cuts, diameter, spacing, offset=fromMm(0.25),
         prolongation=fromMm(0.5)):
@@ -1278,21 +1755,28 @@ class Panel:
         to
         """
         bloatedSubstrate = prep(self.boardSubstrate.substrates.buffer(SHP_EPSILON))
+        offsetCuts = []
         for cut in cuts:
             cut = cut.simplify(SHP_EPSILON) # Remove self-intersecting geometry
             cut = prolongCut(cut, prolongation)
             offsetCut = cut.parallel_offset(offset, "left")
-            length = offsetCut.length
+            offsetCuts.append(offsetCut)
+
+        for cut in listGeometries(shapely.ops.unary_union(offsetCuts).simplify(SHP_EPSILON)):
+            self.renderedMousebiteCounter += 1
+            length = cut.length
             count = int(length / spacing) + 1
             for i in range(count):
                 if count == 1:
-                    hole = offsetCut.interpolate(0.5, normalized=True)
+                    hole = cut.interpolate(0.5, normalized=True)
                 else:
-                    hole = offsetCut.interpolate( i * length / (count - 1) )
+                    hole = cut.interpolate( i * length / (count - 1) )
                 if bloatedSubstrate.intersects(hole):
-                    self.addNPTHole(wxPoint(hole.x, hole.y), diameter)
+                    self.addNPTHole(toKiCADPoint((hole.x, hole.y)), diameter,
+                                    ref=f"KiKit_MB_{self.renderedMousebiteCounter}_{i+1}",
+                                    excludedFromPos=True)
 
-    def makeCutsToLayer(self, cuts, layer=Layer.Cmts_User, prolongation=fromMm(0)):
+    def makeCutsToLayer(self, cuts, layer=Layer.Cmts_User, prolongation=fromMm(0), width=fromMm(0.3)):
         """
         Take a list of cuts and render them as lines on given layer. The cuts
         can be prolonged just like with mousebites.
@@ -1307,49 +1791,84 @@ class Panel:
                 segment = pcbnew.PCB_SHAPE()
                 segment.SetShape(STROKE_T.S_SEGMENT)
                 segment.SetLayer(layer)
-                segment.SetStart(wxPoint(*a))
-                segment.SetEnd(wxPoint(*b))
-                segment.SetWidth(fromMm(0.3))
+                segment.SetStart(toKiCADPoint(a))
+                segment.SetEnd(toKiCADPoint(b))
+                segment.SetWidth(width)
                 self.board.Add(segment)
 
-    def addNPTHole(self, position, diameter, paste=False):
+    def addNPTHole(self, position: VECTOR2I, diameter: KiLength,
+                   paste: bool=False, ref: Optional[str]=None,
+                   excludedFromPos: bool=False,
+                   solderMaskMargin: Optional[KiLength] = None,
+    ) -> None:
         """
-        Add a drilled non-plated hole to the position (`wxPoint`) with given
+        Add a drilled non-plated hole to the position (`VECTOR2I`) with given
         diameter. The paste option allows to place the hole on the paste layers.
         """
         footprint = pcbnew.FootprintLoad(KIKIT_LIB, "NPTH")
         footprint.SetPosition(position)
         for pad in footprint.Pads():
-            pad.SetDrillSize(pcbnew.wxSize(diameter, diameter))
-            pad.SetSize(pcbnew.wxSize(diameter, diameter))
+            pad.SetDrillSize(toKiCADPoint((diameter, diameter)))
+            pad.SetSize(toKiCADPoint((diameter, diameter)))
+            if solderMaskMargin is not None:
+                footprint.SetLocalSolderMaskMargin(solderMaskMargin)
             if paste:
                 layerSet = pad.GetLayerSet()
                 layerSet.AddLayer(Layer.F_Paste)
                 layerSet.AddLayer(Layer.B_Paste)
                 pad.SetLayerSet(layerSet)
+        if ref is not None:
+            footprint.SetReference(ref)
+        if hasattr(footprint, "SetExcludedFromPosFiles"): # KiCAD 6 doesn't support this attribute
+            footprint.SetExcludedFromPosFiles(excludedFromPos)
+        if hasattr(footprint, "SetExcludedFromBOM"):
+            footprint.SetExcludedFromBOM(True)
+        if hasattr(footprint, "SetBoardOnly"):
+            footprint.SetBoardOnly(True)
         self.board.Add(footprint)
 
-    def addFiducial(self, position, copperDiameter, openingDiameter, bottom=False):
+    def addFiducial(self, position: VECTOR2I, copperDiameter: KiLength,
+                    openingDiameter: KiLength, bottom: bool = False,
+                    paste: bool = False, ref: Optional[str] = None) -> None:
         """
-        Add fiducial, i.e round copper pad with solder mask opening to the position (`wxPoint`),
-        with given copperDiameter and openingDiameter. By setting bottom to True, the fiducial
-        is placed on bottom side.
+        Add fiducial, i.e round copper pad with solder mask opening to the
+        position (`VECTOR2I`), with given copperDiameter and openingDiameter. By
+        setting bottom to True, the fiducial is placed on bottom side. The
+        fiducial can also have an opening on the stencil. This is enabled by
+        paste = True.
         """
         footprint = pcbnew.FootprintLoad(KIKIT_LIB, "Fiducial")
         # As of V6, the footprint first needs to be added to the board,
         # then we can change its properties. Otherwise, it misses parent pointer
         # and KiCAD crashes.
         self.board.Add(footprint)
-        footprint.SetPosition(position)
-        if(bottom):
-            if isV6():
-                footprint.Flip(position, False)
-            else:
-                footprint.Flip(position)
+        if ref is not None:
+            footprint.SetReference(ref)
+        if hasattr(footprint, "SetExcludedFromBOM"):
+            footprint.SetExcludedFromBOM(True)
+        if hasattr(footprint, "SetBoardOnly"):
+            footprint.SetBoardOnly(True)
         for pad in footprint.Pads():
-            pad.SetSize(pcbnew.wxSize(copperDiameter, copperDiameter))
+            pad.SetSize(toKiCADPoint((copperDiameter, copperDiameter)))
             pad.SetLocalSolderMaskMargin(int((openingDiameter - copperDiameter) / 2))
             pad.SetLocalClearance(int((openingDiameter - copperDiameter) / 2))
+            if paste:
+                layerSet = pad.GetLayerSet()
+                layerSet.AddLayer(Layer.F_Paste)
+                pad.SetLayerSet(layerSet)
+
+        for drawing in footprint.GraphicalItems():
+            if drawing.GetShape() != pcbnew.SHAPE_T_CIRCLE:
+                continue
+            if drawing.GetLayer() == Layer.F_Fab:
+                drawing.SetEnd(toKiCADPoint((openingDiameter / 2, 0)))
+            if drawing.GetLayer() == Layer.F_CrtYd:
+                drawing.SetEnd(toKiCADPoint((openingDiameter / 2 + fromMm(0.1), 0)))
+
+        footprint.SetPosition(position)
+
+        if bottom:
+            footprint.Flip(position, False)
 
 
     def panelCorners(self, horizontalOffset=0, verticalOffset=0):
@@ -1358,14 +1877,15 @@ class Panel:
         corners of the panel. You can specify offsets.
         """
         minx, miny, maxx, maxy = self.panelBBox()
-        topLeft = wxPoint(minx + horizontalOffset, miny + verticalOffset)
-        topRight = wxPoint(maxx - horizontalOffset, miny + verticalOffset)
-        bottomLeft = wxPoint(minx + horizontalOffset, maxy - verticalOffset)
-        bottomRight = wxPoint(maxx - horizontalOffset, maxy - verticalOffset)
+        topLeft = toKiCADPoint((minx + horizontalOffset, miny + verticalOffset))
+        topRight = toKiCADPoint((maxx - horizontalOffset, miny + verticalOffset))
+        bottomLeft = toKiCADPoint((minx + horizontalOffset, maxy - verticalOffset))
+        bottomRight = toKiCADPoint((maxx - horizontalOffset, maxy - verticalOffset))
         return [topLeft, topRight, bottomLeft, bottomRight]
 
-    def addCornerFiducials(self, fidCount, horizontalOffset, verticalOffset,
-            copperDiameter, openingDiameter):
+    def addCornerFiducials(self, fidCount: int, horizontalOffset: KiLength,
+                           verticalOffset: KiLength, copperDiameter: KiLength,
+                           openingDiameter: KiLength, paste: bool = False) -> None:
         """
         Add up to 4 fiducials to the top-left, top-right, bottom-left and
         bottom-right corner of the board (in this order). This function expects
@@ -1373,28 +1893,46 @@ class Panel:
 
         The offsets are measured from the outer edges of the substrate.
         """
-        for pos in self.panelCorners(horizontalOffset, verticalOffset)[:fidCount]:
-            self.addFiducial(pos, copperDiameter, openingDiameter, False)
-            self.addFiducial(pos, copperDiameter, openingDiameter, True)
+        for i, pos in enumerate(self.panelCorners(horizontalOffset, verticalOffset)[:fidCount]):
+            self.addFiducial(pos, copperDiameter, openingDiameter, False,
+                             paste, ref = f"KiKit_FID_T_{i+1}")
+            self.addFiducial(pos, copperDiameter, openingDiameter, True,
+                             paste, ref = f"KiKit_FID_B_{i+1}")
 
     def addCornerTooling(self, holeCount, horizontalOffset, verticalOffset,
-                         diameter, paste=False):
+                         diameter, paste=False, solderMaskMargin: Optional[KiLength]=None):
         """
         Add up to 4 tooling holes to the top-left, top-right, bottom-left and
         bottom-right corner of the board (in this order). This function expects
         there is enough space on the board/frame/rail to place the feature.
 
         The offsets are measured from the outer edges of the substrate.
+
+        Optionally, a solder mask margin (diameter) can also be specified.
         """
-        for pos in self.panelCorners(horizontalOffset, verticalOffset)[:holeCount]:
-            self.addNPTHole(pos, diameter, paste)
+        for i, pos in enumerate(self.panelCorners(horizontalOffset, verticalOffset)[:holeCount]):
+            self.addNPTHole(pos, diameter, paste, ref=f"KiKit_TO_{i+1}", excludedFromPos=False,
+                            solderMaskMargin=solderMaskMargin)
 
     def addMillFillets(self, millRadius):
         """
         Add fillets to inner conernes which will be produced a by mill with
-        given radius.
+        given radius. This operation simulares milling.
         """
         self.boardSubstrate.millFillets(millRadius)
+
+    def addTabMillFillets(self, millRadius):
+        """
+        Add fillets to inner conernes which will be produced a by mill with
+        given radius. Simulates milling only on the outside of the board;
+        internal features of the board are not affected.
+        """
+        self.boardSubstrate.millFillets(millRadius)
+        holes = []
+        for s in self.substrates:
+            for int in s.interiors():
+                holes.append(Polygon(int.coords))
+        self.boardSubstrate.cut(shapely.ops.unary_union(holes))
 
     def clearTabsAnnotations(self):
         """
@@ -1404,7 +1942,7 @@ class Panel:
             s.annotations = list(
                 filter(lambda x: not isinstance(x, TabAnnotation), s.annotations))
 
-    def buildTabsFromAnnotations(self):
+    def buildTabsFromAnnotations(self, fillet: KiLength) -> List[LineString]:
         """
         Given annotations for the individual substrates, create tabs for them.
         Tabs are appended to the panel, cuts are returned.
@@ -1413,9 +1951,10 @@ class Panel:
         """
         tabs, cuts = [], []
         for s in self.substrates:
-            t, c = buildTabs(s, s.partitionLine, s.annotations)
+            t, c = buildTabs(self, s, s.partitionLine, s.annotations, fillet)
             tabs.extend(t)
             cuts.extend(c)
+        self.forwardTabs.extend(tabs)
         self.boardSubstrate.union(tabs)
         return cuts
 
@@ -1502,18 +2041,18 @@ class Panel:
             midy = (miny + maxy) / 2
 
             for x, y in product([minx, maxx], [miny, maxy]):
-                dir = normalize((midx - x, midy - y))
+                dir = normalize((np.sign(midx - x), np.sign(midy - y)))
                 a = TabAnnotation(None, (x, y), dir, width)
                 self.substrates[i].annotations.append(a)
 
-    def _buildSingleFullTab(self, s: Substrate, a: KiKitPoint, b: KiKitPoint,
-                            cutoutDepth: KiLength) \
+    def _buildSingleFullTab(self, s: Substrate, a: KiPoint, b: KiPoint,
+                            cutoutDepth: KiLength, patchConrners: bool) \
             -> Tuple[List[LineString], List[Polygon]]:
         partitionFace = LineString([a, b])
 
         npa, npb = np.array(a), np.array(b)
 
-        spanDirection = np.around(normalize(npb - npa))
+        spanDirection = np.around(normalize(npb - npa), 2)
         spanDirection = np.array([spanDirection[1], -spanDirection[0]])
 
         # We have to ensure that the direction always points towards the substrate
@@ -1527,24 +2066,25 @@ class Panel:
         candidateBox = Polygon([npa - spanDirection, npb - spanDirection, npb + sideEdge, npa + sideEdge])
         faceCandidate = s.exterior().intersection(candidateBox)
 
-        expectedDirection = np.around(normalize(npb - npa))
+        expectedDirection = np.around(normalize(npb - npa), 2)
         faceSegments = [LineString(x) for x in linestringToSegments(faceCandidate.exterior)
             if np.array_equal(
-                np.around(normalize(np.array(x[0]) - np.array(x[1]))),
+                np.around(normalize(np.array(x[0]) - np.array(x[1])), 2),
                 expectedDirection) or
                np.array_equal(
-                np.around(normalize(np.array(x[1]) - np.array(x[0]))),
+                np.around(normalize(np.array(x[1]) - np.array(x[0])), 2),
                 expectedDirection)]
-        faceDistances = [(x, np.around(partitionFace.distance(x))) for x in faceSegments]
+        faceDistances = [(x, np.around(partitionFace.distance(x), 2)) for x in faceSegments]
         minFaceDistance = min(faceDistances, key=lambda x: x[1])[1]
 
-        cutFaces = [x for x, d in faceDistances if d == minFaceDistance]
+        cutFaces = [x for x, d in faceDistances if abs(d - minFaceDistance) < SHP_EPSILON]
         tabs, cuts = [], []
         for cutLine in listGeometries(shapely.ops.unary_union(cutFaces)):
-            polygon = Polygon(list(cutLine.coords) +
-                [np.array(cutLine.coords[-1]) - minFaceDistance * spanDirection,
-                 np.array(cutLine.coords[0]) - minFaceDistance * spanDirection])
-            tabs.append(polygon)
+            if minFaceDistance > 0: # Do not generate degenerated polygons
+                polygon = Polygon(list(cutLine.coords) +
+                    [np.array(cutLine.coords[-1]) - minFaceDistance * spanDirection,
+                    np.array(cutLine.coords[0]) - minFaceDistance * spanDirection])
+                tabs.append(polygon)
             cuts.append(LineString(list(cutLine.coords)[::-1]))
 
         solidThickness = max(0, minFaceDistance - cutoutDepth)
@@ -1552,17 +2092,18 @@ class Panel:
             tabs.append(Polygon([npa, npb,
                                  npb + spanDirection * solidThickness,
                                  npa + spanDirection * solidThickness]))
-
-        # Generate corner patches - we don't want cutouts on the board corners,
-        # so we create a triangle that will patch it.
-        for point in [npa, npb]:
-            corner = min(s.exteriorRing().coords, key=lambda x: Point(*x).distance(Point(*point)))
-            patch = Polygon([point, corner, corner - minFaceDistance * spanDirection])
-            tabs.append(patch)
+        if patchConrners:
+            # Generate corner patches - we don't want cutouts on the board corners,
+            # so we create a triangle that will patch it.
+            for point in [npa, npb]:
+                corner = min(s.exteriorRing().coords, key=lambda x: Point(*x).distance(Point(*point)))
+                patch = Polygon([point, corner, corner - minFaceDistance * spanDirection])
+                tabs.append(patch)
         return cuts, tabs
 
 
-    def buildFullTabs(self, cutoutDepth: KiLength) -> List[shapely.geometry.LineString]:
+    def buildFullTabs(self, cutoutDepth: KiLength, patchCorners: bool = True) \
+            -> List[shapely.geometry.LineString]:
         """
         Make full tabs. This strategy basically cuts the bounding boxes of the
         PCBs. Not suitable for mousebites or PCB that doesn't have a rectangular
@@ -1580,12 +2121,54 @@ class Panel:
         for s in self.substrates:
             for fragment in listGeometries(s.partitionLine):
                 for a, b in linestringToSegments(fragment):
-                    c, t = self._buildSingleFullTab(s, a, b, cutoutDepth)
+                    c, t = self._buildSingleFullTab(s, a, b, cutoutDepth, patchCorners)
                     self.appendSubstrate(t)
                     cuts += c
 
+        # Fill any concavities between rounded-corner boards by adding
+        # filler substrate in the space between the boards and their
+        # convex hull. This replaces the per-corner triangle patches which
+        # created spike artifacts when boards had rounded corners. The
+        # original boards' interior holes (routed cutouts on Edge.Cuts) are
+        # subtracted back out so they are not inadvertently filled in.
+        hull = self.boardSubstrate.substrates.convex_hull
+        filler = hull.difference(self.boardSubstrate.substrates)
+        boardInteriors = [
+            Polygon(ring)
+            for s in self.substrates
+            for ring in s.substrates.interiors
+        ]
+        if boardInteriors:
+            filler = filler.difference(shapely.ops.unary_union(boardInteriors))
+        self.appendSubstrate(filler)
+
         return cuts
 
+    def inheritLayerNames(self, board):
+        for layer in pcbnew.LSET.AllLayersMask().Seq():
+            name = board.GetLayerName(layer)
+            self.board.SetLayerName(layer, name)
+
+    def inheritEnabledLayers(self, board):
+        """
+        Extend the panel's enabled layer set to include all layers enabled in
+        the given source board, so the panel never has fewer enabled layers
+        than any of its sources.
+        """
+        lset = self.board.GetEnabledLayers()
+        lset.addLayerSet(board.GetEnabledLayers())
+        self.board.SetEnabledLayers(lset)
+
+    def _ensureLayerEnabled(self, layer):
+        """
+        Enable the given layer on the panel board if it is not already enabled.
+        Called before placing any KiKit-generated item on a layer so that the
+        layer is always visible after save.
+        """
+        lset = self.board.GetEnabledLayers()
+        if not lset.Contains(layer):
+            lset.AddLayer(layer)
+            self.board.SetEnabledLayers(lset)
 
     def inheritCopperLayers(self, board):
         """
@@ -1611,6 +2194,8 @@ class Panel:
             strokeWidth: KiLength=fromMm(1), strokeSpacing: KiLength=fromMm(1),
             orientation: KiAngle=fromDegrees(45)) -> None:
         """
+        This function is deprecated, please, use panel features instead.
+
         Fill given layers with copper on unused areas of the panel (frame, rails
         and tabs). You can specify the clearance, if it should be hatched
         (default is solid) or shape the strokes of hatched pattern.
@@ -1618,10 +2203,11 @@ class Panel:
         By default, fills top and bottom layer, but you can specify any other
         copper layer that is enabled.
         """
+        _, _, maxx, maxy = self.panelBBox()
         if not self.boardSubstrate.isSinglePiece():
-            raise RuntimeError("The substrate has to be a single piece to fill unused areas")
-        if not len(layers)>0:
-            raise RuntimeError("No layers to add copper to")
+            self.reportError(toKiCADPoint((maxx, maxy)), "The substrate has to be a single piece to fill unused areas")
+        if len(layers) == 0:
+            self.reportError(toKiCADPoint((maxx, maxy)), "No layers to add copper to")
         increaseZonePriorities(self.board)
 
         zoneArea = self.boardSubstrate.exterior()
@@ -1634,17 +2220,16 @@ class Panel:
             zoneContainer = pcbnew.ZONE(self.board)
             if hatched:
                 zoneContainer.SetFillMode(pcbnew.ZONE_FILL_MODE_HATCH_PATTERN)
-                zoneContainer.SetHatchOrientation(orientation // 10)
+                zoneContainer.SetHatchOrientation(orientation)
                 zoneContainer.SetHatchGap(strokeSpacing)
                 zoneContainer.SetHatchThickness(strokeWidth)
             zoneContainer.Outline().AddOutline(linestringToKicad(g.exterior))
             for hole in g.interiors:
                 zoneContainer.Outline().AddHole(linestringToKicad(hole))
-            zoneContainer.SetPriority(0)
+            zoneContainer.SetAssignedPriority(0)
 
             for l in layers:
-                if not self.board.GetEnabledLayers().Contains(l):
-                    continue
+                self._ensureLayerEnabled(l)
                 zoneContainer = zoneContainer.Duplicate()
                 zoneContainer.SetLayer(l)
                 self.board.Add(zoneContainer)
@@ -1668,24 +2253,21 @@ class Panel:
 
     def addKeepout(self, area, noTracks=True, noVias=True, noCopper=True):
         """
-        Add a keepout area from top and bottom layers. Area is a shapely
+        Add a keepout area to all copper layers. Area is a shapely
         polygon. Return the keepout area.
         """
         zone = polygonToZone(area, self.board)
         zone.SetIsRuleArea(True)
         zone.SetDoNotAllowTracks(noTracks)
         zone.SetDoNotAllowVias(noVias)
-        zone.SetDoNotAllowCopperPour(noCopper)
+        setDoNotAllowZoneFills(zone, noCopper)
 
-        zone.SetLayer(Layer.F_Cu)
-        layerSet = zone.GetLayerSet()
-        layerSet.AddLayer(Layer.B_Cu)
-        zone.SetLayerSet(layerSet)
+        zone.SetLayerSet(pcbnew.LSET.AllCuMask(self.copperLayerCount))
 
         self.board.Add(zone)
         return zone
 
-    def addText(self, text, position, orientation=0,
+    def addText(self, text, position, orientation=fromDegrees(0),
                 width=fromMm(1.5), height=fromMm(1.5), thickness=fromMm(0.3),
                 hJustify=EDA_TEXT_HJUSTIFY_T.GR_TEXT_HJUSTIFY_CENTER,
                 vJustify=EDA_TEXT_VJUSTIFY_T.GR_TEXT_VJUSTIFY_CENTER,
@@ -1699,10 +2281,11 @@ class Panel:
         textObject.SetTextX(position[0])
         textObject.SetTextY(position[1])
         textObject.SetTextThickness(thickness)
-        textObject.SetTextSize(pcbnew.wxSize(width, height))
+        textObject.SetTextSize(toKiCADPoint((width, height)))
         textObject.SetHorizJustify(hJustify)
         textObject.SetVertJustify(vJustify)
         textObject.SetTextAngle(orientation)
+        self._ensureLayerEnabled(layer)
         textObject.SetLayer(layer)
         textObject.SetMirrored(isBottomLayer(layer))
         self.board.Add(textObject)
@@ -1711,31 +2294,19 @@ class Panel:
         """
         Set the auxiliary origin used e.g., for drill files
         """
-        if isV6():
-            self.board.GetDesignSettings().SetAuxOrigin(point)
-        else:
-            self.board.SetAuxOrigin(point)
+        self.board.GetDesignSettings().SetAuxOrigin(point)
 
     def getAuxiliaryOrigin(self):
-        if isV6():
-            return self.board.GetDesignSettings().GetAuxOrigin()
-        else:
-            return self.board.GetAuxOrigin()
+        return self.board.GetDesignSettings().GetAuxOrigin()
 
     def setGridOrigin(self, point):
         """
         Set grid origin
         """
-        if isV6():
-            self.board.GetDesignSettings().SetGridOrigin(point)
-        else:
-            self.board.SetGridOrigin(point)
+        self.board.GetDesignSettings().SetGridOrigin(point)
 
     def getGridOrigin(self):
-        if isV6():
-            return self.board.GetDesignSettings().GetGridOrigin()
-        else:
-            return self.board.GetGridOrigin()
+        return self.board.GetDesignSettings().GetGridOrigin()
 
     def _buildPartitionLineFromBB(self, partition):
         for s in self.substrates:
@@ -1776,10 +2347,14 @@ class Panel:
 
     def buildPartitionLineFromBB(self, boundarySubstrates=[], safeMargin=0):
         """
-        Builds partition & backbone line from bounding boxes of the substrates.
-        You can optionally pass extra substrates (e.g., for frame). Without
-        these extra substrates no partition line would be generated on the side
-        where the boundary is, therefore, there won't be any tabs.
+        Builds partition & backbone line from bounding boxes of the individual
+        board substrates (self.substrates), not from boardSubstrate.
+
+        You can optionally pass extra boundarySubstrates — "ghost" substrates
+        representing future framing or rails. These are used only for partition
+        line computation and are not added to the panel. Without them, no
+        partition line is generated on the panel boundary sides, so no tabs
+        will be placed there.
         """
         partition = substrate.SubstratePartitionLines(
             self.substrates, boundarySubstrates,
@@ -1793,10 +2368,11 @@ class Panel:
         """
         segment = pcbnew.PCB_SHAPE()
         segment.SetShape(STROKE_T.S_SEGMENT)
+        self._ensureLayerEnabled(layer)
         segment.SetLayer(layer)
         segment.SetWidth(thickness)
-        segment.SetStart(pcbnew.wxPoint(start[0], start[1]))
-        segment.SetEnd(pcbnew.wxPoint(end[0], end[1]))
+        segment.SetStart(toKiCADPoint((start[0], start[1])))
+        segment.SetEnd(toKiCADPoint((end[0], end[1])))
         self.board.Add(segment)
         return segment
 
@@ -1825,8 +2401,32 @@ class Panel:
         lines = [box(*s.bounds()).exterior for s in self.substrates]
         self._renderLines(lines, Layer.Cmts_User, fromMm(0.5))
 
+    def debugRenderTabFillet(self):
+        """
+        Render forward tabs, reverse tabs, and raw support geometry on
+        layers to help debug tab fillet issues.
+        - Margin: forward tabs (board-side)
+        - Eco1_User: reverse tabs (frame-side)
+        - Eco2_User: raw support geometry (before fillets)
+        """
+        lines = [t.exterior for t in self.forwardTabs]
+        self._renderLines(lines, Layer.Margin, fromMm(0.3))
+        lines = [t.exterior for t in self.debugReverseTabs]
+        self._renderLines(lines, Layer.Eco1_User, fromMm(0.3))
+        for geom in self.debugRawFrame:
+            outlines = [geom.exterior] if hasattr(geom, 'exterior') else \
+                [g.exterior for g in listGeometries(geom)]
+            self._renderLines(outlines, Layer.Eco2_User, fromMm(0.3))
+            if hasattr(geom, 'interiors'):
+                self._renderLines(list(geom.interiors), Layer.Eco2_User, fromMm(0.3))
+            else:
+                for g in listGeometries(geom):
+                    if hasattr(g, 'interiors'):
+                        self._renderLines(list(g.interiors), Layer.Eco2_User, fromMm(0.3))
+
     def renderBackbone(self, vthickness: KiLength, hthickness: KiLength,
-            vcut: bool, hcut: bool, vskip: int=0, hskip: int=0):
+            vcut: bool, hcut: bool, vskip: int=0, hskip: int=0,
+            vfirst: int=0, hfirst: int=0):
         """
         Render horizontal and vertical backbone lines. If zero thickness is
         specified, no backbone is rendered.
@@ -1837,16 +2437,23 @@ class Panel:
         rendering one (i.e., skip 1 meand that every other backbone will be
         rendered)
 
+        vfirst and hfirst are indices of the first backbone to render. They are
+        1-indexed.
+
         Return a list of cuts
         """
+        if vfirst == 0:
+            vfirst = vskip + 1
+        if hfirst == 0:
+            hfirst = hskip + 1
+
         hbones = [] if hthickness == 0 \
                     else list(filter(lambda l: isHorizontal(l.coords[0], l.coords[1]), self.backboneLines))
-        activeHbones = skipBackbones(hbones, hskip, lambda x: x.coords[0][1])
+        activeHbones = skipBackbones(hbones, hskip, hfirst, lambda x: x.coords[0][1])
 
         vbones = [] if vthickness == 0 \
                     else list(filter(lambda l: isVertical(l.coords[0], l.coords[1]), self.backboneLines))
-        activeVbones = skipBackbones(vbones, vskip, lambda x: x.coords[0][0])
-
+        activeVbones = skipBackbones(vbones, vskip, vfirst, lambda x: x.coords[0][0])
 
         cutpoints = commonPoints(self.backboneLines)
         pieces, cuts = [], []
@@ -1907,10 +2514,12 @@ class Panel:
                     (x[0] + c * vthickness // 2, x[1])])
                 cuts.append(cut)
 
+        self.backbonePieces = pieces
         self.appendSubstrate(pieces)
         return cuts
 
     def addCornerFillets(self, radius):
+        self.filletSize = radius
         corners = self.panelCorners()
         filletOrigins = self.panelCorners(radius, radius)
         for corner, opposite in zip(corners, filletOrigins):
@@ -1925,10 +2534,20 @@ class Panel:
             cutShape = square.difference(filletCircle)
             self.boardSubstrate.cut(cutShape)
 
-    def addCornerChamfers(self, size):
+    def addCornerChamfers(self, horizontalSize: KiLength, verticalSize: Optional[KiLength] = None):
+        """
+        Add chamfers to the panel frame. The chamfer is specified as size in
+        horizontal and vertical direction. If you specify only the horizontal
+        one, the chamfering will be 45°.
+        """
+        if verticalSize is None:
+            verticalSize = horizontalSize
+        self.chamferWidth = horizontalSize
+        self.chamferHeight = verticalSize
+
         corners = self.panelCorners(-SHP_EPSILON, -SHP_EPSILON)
-        verticalStops = self.panelCorners(-SHP_EPSILON, size)
-        horizontalStops = self.panelCorners(size, -SHP_EPSILON)
+        verticalStops = self.panelCorners(-SHP_EPSILON, verticalSize)
+        horizontalStops = self.panelCorners(horizontalSize, -SHP_EPSILON)
         for t, v, h in zip(corners, verticalStops, horizontalStops):
             cutPoly = Polygon([t, v, h, t])
             self.boardSubstrate.cut(cutPoly)
@@ -1939,7 +2558,7 @@ class Panel:
         specify the panel placement in the sheet. When we translate panel as the
         last operation, none of the operations have to be placement-aware.
         """
-        vec = wxPoint(vec[0], vec[1])
+        vec = toKiCADPoint(vec)
         for drawing in self.board.GetDrawings():
             drawing.Move(vec)
         for footprint in self.board.GetFootprints():
@@ -1953,14 +2572,67 @@ class Panel:
         self.boardSubstrate.translate(vec)
         self.backboneLines = [shapely.affinity.translate(bline, vec[0], vec[1])
                               for bline in self.backboneLines]
+        self.forwardTabs = [shapely.affinity.translate(t, vec[0], vec[1])
+                            for t in self.forwardTabs]
+        if self.backbonePieces is not None:
+            self.backbonePieces = [shapely.affinity.translate(p, vec[0], vec[1])
+                                   for p in self.backbonePieces]
+        self.debugReverseTabs = [shapely.affinity.translate(t, vec[0], vec[1])
+                                 for t in self.debugReverseTabs]
+        self.debugRawFrame = [shapely.affinity.translate(g, vec[0], vec[1])
+                              for g in self.debugRawFrame]
         self.hVCuts = [c + vec[1] for c in self.hVCuts]
         self.vVCuts = [c + vec[0] for c in self.vVCuts]
         for c in self.vVCuts:
             c += vec[1]
         self.setAuxiliaryOrigin(self.getAuxiliaryOrigin() + vec)
         self.setGridOrigin(self.getGridOrigin() + vec)
+        for error in self.errors:
+            error = (error[0] + vec, error[1])
         for drcE in self.drcExclusions:
             drcE.position += vec
+
+    def addPanelDimensions(self, layer: Layer, offset: KiLength) -> None:
+        """
+        Add vertial and horizontal dimensions to the panel
+        """
+        minx, miny, maxx, maxy = self.panelBBox()
+
+        self._ensureLayerEnabled(layer)
+
+        hDim = pcbnew.PCB_DIM_ORTHOGONAL(self.board)
+        hDim.SetOrientation(pcbnew.PCB_DIM_ORTHOGONAL.DIR_HORIZONTAL)
+        hDim.SetHeight(-offset)
+        hDim.SetStart(toKiCADPoint((minx, miny)))
+        hDim.SetEnd(toKiCADPoint((maxx, miny)))
+        hDim.SetLayer(layer)
+        hDim.SetUnitsMode(DIM_UNITS_MODE_MM)
+        hDim.SetSuppressZeroes(True)
+        if self.chamferHeight is not None:
+            hDim.SetExtensionOffset(-self.chamferHeight)
+        if self.filletSize is not None:
+            hDim.SetExtensionOffset(-self.filletSize)
+        self.board.Add(hDim)
+
+        vDim = pcbnew.PCB_DIM_ORTHOGONAL(self.board)
+        vDim.SetOrientation(pcbnew.PCB_DIM_ORTHOGONAL.DIR_VERTICAL)
+        vDim.SetHeight(-offset)
+        vDim.SetStart(toKiCADPoint((minx, miny)))
+        vDim.SetEnd(toKiCADPoint((minx, maxy)))
+        vDim.SetLayer(layer)
+        vDim.SetUnitsMode(DIM_UNITS_MODE_MM)
+        vDim.SetSuppressZeroes(True)
+        if self.chamferWidth is not None:
+            vDim.SetExtensionOffset(-self.chamferWidth)
+        if self.filletSize is not None:
+            vDim.SetExtensionOffset(-self.filletSize)
+        self.board.Add(vDim)
+
+    def apply(self, feature: Any) -> None:
+        """
+        Apply given feature to the panel
+        """
+        feature.apply(self)
 
 
 def getFootprintByReference(board, reference):
@@ -1972,15 +2644,18 @@ def getFootprintByReference(board, reference):
             return f
     raise RuntimeError(f"Footprint with reference '{reference}' not found")
 
-def extractSourceAreaByAnnotation(board, reference):
+def extractSourceAreaByAnnotation(board, reference, layer=Layer.Edge_Cuts):
     """
     Given a board and a reference to annotation in the form of symbol
     `kikit:Board`, extract the source area. The source area is a bounding box of
-    continuous lines in the Edge.Cuts on which the arrow in reference point.
+    continuous lines in the specified layer on which the arrow in reference point.
     """
-    annotation = getFootprintByReference(board, reference)
+    try:
+        annotation = getFootprintByReference(board, reference)
+    except Exception:
+        raise RuntimeError(f"Cannot extract board - boards is specified via footprint with reference '{reference}' which was not found")
     tip = annotation.GetPosition()
-    edges = collectEdges(board, Layer.Edge_Cuts)
+    edges = collectEdges(board, layer)
     # KiCAD 6 will need an adjustment - method Collide was introduced with
     # different parameters. But v6 API is not available yet, so we leave this
     # to future ourselves.
@@ -1988,7 +2663,7 @@ def extractSourceAreaByAnnotation(board, reference):
     rings = extractRings(edges)
     ringPointedAt = indexOf(rings, lambda x: pointedAt in x)
     if ringPointedAt == -1:
-        raise RuntimeError("Annotation symbol '{reference}' does not point to a board edge")
+        raise RuntimeError(f"Annotation symbol '{reference}' does not point to a board edge")
     return findBoundingBox([edges[i] for i in rings[ringPointedAt]])
 
 

@@ -37,7 +37,7 @@ def readTemplate(path):
         "HtmlTemplate": HtmlTemplate
     }
     path = resolveTemplatePath(path)
-    with open(os.path.join(path, "template.json")) as jsonFile:
+    with open(os.path.join(path, "template.json"), encoding="utf-8") as jsonFile:
         parameters = json.load(jsonFile)
     try:
         tType = parameters["type"]
@@ -59,7 +59,7 @@ def copyRelativeTo(sourceTree, sourceFile, outputDir):
 class Template:
     def __init__(self, directory):
         self.directory = directory
-        with open(os.path.join(directory, "template.json")) as jsonFile:
+        with open(os.path.join(directory, "template.json"), encoding="utf-8") as jsonFile:
             self.parameters = json.load(jsonFile)
         self.extraResources = []
         self.boards = []
@@ -114,16 +114,14 @@ class Template:
             boardDesc["gerbers"] = os.path.join(dirPrefix, boardName + "-gerbers.zip")
             boardDesc["file"] = os.path.join(dirPrefix, boardName + ".kicad_pcb")
 
-            subprocess.check_call([pcbdraw, "--vcuts", "--silent", boardDesc["source"],
+            subprocess.check_call([pcbdraw, "plot", "--vcuts=Cmts.User", "--silent", "--side=front", boardDesc["source"],
                 os.path.join(outputDirectory, boardDesc["front"])])
-            subprocess.check_call([pcbdraw, "--vcuts", "--silent", "--back", boardDesc["source"],
+            subprocess.check_call([pcbdraw, "plot", "--vcuts=Cmts.User", "--silent", "--side=back", boardDesc["source"],
                 os.path.join(outputDirectory, boardDesc["back"])])
 
             tmp = tempfile.mkdtemp()
             export.gerberImpl(boardDesc["source"], tmp)
-            gerbers = [os.path.join(tmp, x) for x in os.listdir(tmp)]
-            subprocess.check_call(["zip", "-j",
-                os.path.join(outputDirectory, boardDesc["gerbers"])] + gerbers)
+            shutil.make_archive(os.path.join(outputDirectory, boardDesc["gerbers"])[:-4], "zip", tmp)
             shutil.rmtree(tmp)
 
             shutil.copy(boardDesc["source"], os.path.join(outputDirectory, boardDesc["file"]))
@@ -159,10 +157,10 @@ class HtmlTemplate(Template):
     def addDescriptionFile(self, description):
         if not description.endswith(".md"):
             raise RuntimeError("Only markdown descriptions are supported for now")
-        self.description = markdown2.markdown_path(description, extras=["fenced-code-blocks"])
+        self.description = markdown2.markdown_path(description, extras=["fenced-code-blocks", "tables"])
 
     def _renderPage(self, outputDirectory):
-        with open(os.path.join(self.directory, "index.html")) as templateFile:
+        with open(os.path.join(self.directory, "index.html"), encoding="utf-8") as templateFile:
             template = pybars.Compiler().compile(templateFile.read())
         gitRev = self.gitRevision()
         content = template({
@@ -174,7 +172,7 @@ class HtmlTemplate(Template):
             "boards": self.boards,
             "description": self.description
         })
-        with open(os.path.join(outputDirectory, "index.html"),"w") as outFile:
+        with open(os.path.join(outputDirectory, "index.html"),"w", encoding="utf-8") as outFile:
             outFile.write(content)
 
 def boardpage(outdir, description, board, resource, template, repository, name):

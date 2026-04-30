@@ -1,11 +1,12 @@
-from sys import stderr
-from numpy.core.fromnumeric import std
-from numpy.lib.utils import source
-from pcbnewTransition import pcbnew, isV6
+import time
+import traceback
+from kikit.defs import EDA_TEXT_HJUSTIFY_T, EDA_TEXT_VJUSTIFY_T
+import pcbnew
 from kikit.panelize_ui_impl import loadPresetChain, obtainPreset, mergePresets
 from kikit import panelize_ui
-from kikit.panelize import appendItem
-from kikit.common import PKG_BASE
+from kikit.panelize import NonFatalErrors, appendItem
+from kikit.common import PKG_BASE, findBoardBoundingBox, fromMm
+from .common import initDialog, destroyDialog
 import kikit.panelize_ui_sections
 import wx
 import json
@@ -24,6 +25,7 @@ class ExceptionThread(Thread):
             super().run()
         except Exception as e:
             self.exception = e
+            self.traceback = traceback.format_exc()
 
 def replaceExt(file, ext):
     return os.path.splitext(file)[0] + ext
@@ -47,38 +49,72 @@ def presetDifferential(source, target):
     return result
 
 
-def transplateBoard(source, target):
+def transplateBoard(source, target, update=lambda x: None):
+    CLEAR_MSG = "Clearing the old board in UI"
+    RENDER_MSG = "Rendering the new board in UI"
+
+    target.ClearProject()
+    target.DeleteAllFootprints()
+
     items = chain(
         list(target.GetDrawings()),
         list(target.GetFootprints()),
         list(target.GetTracks()),
         list(target.Zones()))
     for x in items:
+        update(CLEAR_MSG)
         target.Remove(x)
 
-    targetNetinfo = target.GetNetInfo()
-    targetNetinfo.RemoveUnusedNets()
+    for x in list(target.GetNetInfo().NetsByNetcode().values()):
+        update(CLEAR_MSG)
+        target.Remove(x)
 
+    update(RENDER_MSG)
+    target.SetProperties(source.GetProperties())
+    update(RENDER_MSG)
+    target.SetPageSettings(source.GetPageSettings())
+    update(RENDER_MSG)
+    target.SetTitleBlock(source.GetTitleBlock())
     for x in source.GetDrawings():
+        update(RENDER_MSG)
         appendItem(target, x)
     for x in source.GetFootprints():
+        update(RENDER_MSG)
         appendItem(target, x)
     for x in source.GetTracks():
+        update(RENDER_MSG)
         appendItem(target, x)
     for x in source.Zones():
+        update(RENDER_MSG)
         appendItem(target, x)
-    for n in [n for _, n in source.GetNetInfo().NetsByNetcode().items()]:
-        targetNetinfo.AppendNet(n)
 
-    if isV6():
-        d = target.GetDesignSettings()
-        d.CloneFrom(source.GetDesignSettings())
-    else:
-        target.SetDesignSettings(source.GetDesignSettings())
-    target.SetProperties(source.GetProperties())
-    target.SetPageSettings(source.GetPageSettings())
-    target.SetTitleBlock(source.GetTitleBlock())
-    target.SetZoneSettings(source.GetZoneSettings())
+    update(RENDER_MSG)
+    d = target.GetDesignSettings()
+    d.CloneFrom(source.GetDesignSettings())
+    target.SetEnabledLayers(source.GetEnabledLayers())
+
+
+
+def drawTemporaryNotification(board, sourceFilename):
+    try:
+        bbox = findBoardBoundingBox(board)
+    except Exception:
+        # If the output is empty...
+        bbox = pcbnew.BOX2I(pcbnew.VECTOR2I(0, 0), pcbnew.VECTOR2I(0, 0))
+
+    lset = board.GetEnabledLayers()
+    lset.AddLayer(pcbnew.Margin)
+    board.SetEnabledLayers(lset)
+
+    text = pcbnew.PCB_TEXT(board)
+    text.SetLayer(pcbnew.Margin)
+    text.SetText(f"PREVIEW ONLY. PANEL SAVED IN {sourceFilename}")
+    text.SetPosition(pcbnew.VECTOR2I(bbox.GetX() + bbox.GetWidth() // 2, bbox.GetY() + bbox.GetHeight()) + pcbnew.VECTOR2I(0, fromMm(2)))
+    text.SetTextThickness(fromMm(0.4))
+    text.SetTextSize(pcbnew.VECTOR2I(fromMm(3), fromMm(3)))
+    text.SetVertJustify(EDA_TEXT_VJUSTIFY_T.GR_TEXT_VJUSTIFY_TOP)
+    text.SetHorizJustify(EDA_TEXT_HJUSTIFY_T.GR_TEXT_HJUSTIFY_CENTER)
+    board.Add(text)
 
 
 class SFile():
@@ -90,6 +126,17 @@ class SFile():
     def validate(self, x):
         return x
 
+class SInputFile(SFile):
+    def __init__(self, nameFilter):
+        super().__init__(nameFilter)
+        self.description = "Input file"
+        self.isGuiRelevant = lambda section: True
+
+class SOuputFile(SFile):
+    def __init__(self, nameFilter):
+        super().__init__(nameFilter)
+        self.description = "Output file"
+        self.isGuiRelevant = lambda section: True
 
 class ParameterWidgetBase:
     def __init__(self, parent, name, parameter):
@@ -149,7 +196,8 @@ class InputFileWidget(ParameterWidgetBase):
         super().__init__(parent, name, parameter)
         self.widget = wx.FilePickerCtrl(
             parent, wx.ID_ANY, wx.EmptyString, name,
-            parameter.nameFilter, wx.DefaultPosition, wx.DefaultSize, wx.FLP_DEFAULT_STYLE)
+            parameter.nameFilter, wx.DefaultPosition, wx.DefaultSize,
+            wx.FLP_OPEN | wx.FLP_FILE_MUST_EXIST)
         self.widget.Bind(wx.EVT_FILEPICKER_CHANGED, onChange)
 
     def getValue(self):
@@ -158,12 +206,28 @@ class InputFileWidget(ParameterWidgetBase):
     def setValue(self, value):
         self.widget.SetPath(value)
 
+class OutputFileWidget(ParameterWidgetBase):
+    def __init__(self, parent, name, parameter, onChange):
+        super().__init__(parent, name, parameter)
+        self.widget = wx.FilePickerCtrl(
+            parent, wx.ID_ANY, wx.EmptyString, name,
+            parameter.nameFilter, wx.DefaultPosition, wx.DefaultSize,
+            wx.FLP_SAVE | wx.FLP_OVERWRITE_PROMPT)
+        self.widget.Bind(wx.EVT_FILEPICKER_CHANGED, onChange)
+
+    def getValue(self):
+        return self.widget.GetPath()
+
+    def setValue(self, value):
+        self.widget.SetPath(value)
 
 def obtainParameterWidget(parameter):
     if isinstance(parameter, kikit.panelize_ui_sections.SChoiceBase):
         return ChoiceWidget
-    if isinstance(parameter, SFile):
+    if isinstance(parameter, SInputFile):
         return InputFileWidget
+    if isinstance(parameter, SOuputFile):
+        return OutputFileWidget
     return TextWidget
 
 
@@ -238,6 +302,8 @@ class PanelizeDialog(wx.Dialog):
 
         self.board = board
         self.dirty = False
+        self.progressDlg = None
+        self.lastPulse = time.time()
 
         topMostBoxSizer = wx.BoxSizer(wx.VERTICAL)
 
@@ -344,7 +410,10 @@ class PanelizeDialog(wx.Dialog):
 
         sections = {
             "Input": {
-                "Input file": SFile("*.kicad_pcb")
+                "Input file": SInputFile("*.kicad_pcb")
+            },
+            "Output": {
+                "Output file": SOuputFile("*.kicad_pcb")
             }
         }
         sections.update(kikit.panelize_ui_sections.availableSections)
@@ -381,16 +450,49 @@ class PanelizeDialog(wx.Dialog):
     def OnClose(self, event):
         self.EndModal(0)
 
+    def _updatePanelizationProgress(self, message, force=False):
+        self.phase = message
+        now = time.time()
+
+        if now - self.lastPulse > 1 / 50 or force:
+            self.lastPulse = now
+            if self.progressDlg is not None:
+                self.progressDlg.Pulse(newmsg=f"Running KiKit: {self.phase}")
+            if force:
+                self.progressDlg.Refresh()
+            wx.GetApp().Yield()
+
+    def _panelizationRoutine(self, tempdir, input, panelFile, preset):
+        panelize_ui.doPanelization(input, panelFile, preset)
+
+        # KiCAD 6 does something strange here, so we will load an empty
+        # file if we read it directly, but we can always make a copy and
+        # read that. Copying a file can be lengthy, so we will copy the
+        # file in a thread.
+        copyPanelName = os.path.join(tempdir, "panel-copy.kicad_pcb")
+        shutil.copy(panelFile, copyPanelName)
+        try:
+            shutil.copy(replaceExt(panelFile, ".kicad_pro"), replaceExt(copyPanelName, "kicad_pro"))
+            shutil.copy(replaceExt(panelFile, ".kicad_prl"), replaceExt(copyPanelName, "kicad_prl"))
+        except FileNotFoundError:
+            # We don't care if we didn't manage to copy the files
+            pass
+        self.temporary_panel = pcbnew.LoadBoard(copyPanelName)
+
+    def _pulseWhilePcbnewRefresh(self):
+        while not self.refreshDone:
+            time.sleep(1/50)
+            self._updatePanelizationProgress("Pcbnew is updating the preview")
+
+
     def OnPanelize(self, event):
         with tempfile.TemporaryDirectory(prefix="kikit") as dirname:
             try:
-                panelFile = os.path.join(dirname, "panel.kicad_pcb")
-
-                progressDlg = wx.ProgressDialog(
-                    "Running kikit", "Running kikit, please wait",
+                self.progressDlg = wx.ProgressDialog(
+                    "Running kikit", f"Running KiKit:",
                     parent=self)
-                progressDlg.Show()
-                progressDlg.Pulse()
+                self._updatePanelizationProgress("Starting up")
+                self.progressDlg.Show()
 
                 args = self.kikitArgs()
                 preset = obtainPreset([], **args)
@@ -398,6 +500,13 @@ class PanelizeDialog(wx.Dialog):
                 if len(input) == 0:
                     dlg = wx.MessageDialog(
                         None, f"No input file specified", "Error", wx.OK)
+                    dlg.ShowModal()
+                    dlg.Destroy()
+                    return
+                panelFile = self.sections["Output"].items["Output file"].getValue()
+                if len(panelFile) == 0:
+                    dlg = wx.MessageDialog(
+                        None, f"No output file specified", "Error", wx.OK)
                     dlg.ShowModal()
                     dlg.Destroy()
                     return
@@ -410,30 +519,28 @@ class PanelizeDialog(wx.Dialog):
                     dlg.ShowModal()
                     dlg.Destroy()
                     return
-                thread = ExceptionThread(target=panelize_ui.doPanelization,
-                                         args=(input, panelFile, preset))
+
+                # We run as much as possible in a separate thread to not stall
+                # the UI...
+                thread = ExceptionThread(target=self._panelizationRoutine,
+                                         args=(dirname, input, panelFile, preset))
                 thread.daemon = True
                 thread.start()
                 while True:
-                    progressDlg.Pulse()
-                    thread.join(timeout=1)
+                    self._updatePanelizationProgress("Panelization")
+                    thread.join(timeout=1 / 50)
                     if not thread.is_alive():
                         break
                 if thread.exception:
                     raise thread.exception
-                # KiCAD 6 does something strange here, so we will load
-                # an empty file if we read it directly, but we can always make
-                # a copy and read that:
-                copyPanelName = os.path.join(dirname, "panel-copy.kicad_pcb")
-                shutil.copy(panelFile, copyPanelName)
-                try:
-                    shutil.copy(replaceExt(panelFile, ".kicad_pro"), replaceExt(copyPanelName, "kicad_pro"))
-                    shutil.copy(replaceExt(panelFile, ".kicad_prl"), replaceExt(copyPanelName, "kicad_prl"))
-                except FileNotFoundError:
-                    # We don't care if we didn't manage to copy the files
-                    pass
-                panel = pcbnew.LoadBoard(copyPanelName)
-                transplateBoard(panel, self.board)
+
+                # ...however, transplate board and pcbnew.Refresh has to happen
+                # in the main thread
+                transplateBoard(self.temporary_panel, self.board, self._updatePanelizationProgress)
+                drawTemporaryNotification(self.board, panelFile)
+                self._updatePanelizationProgress("Pcbnew will now refresh panel, the UI might freeze", force=True)
+                pcbnew.Refresh()
+                self._updatePanelizationProgress("Done", force=True)
                 self.dirty = True
             except Exception as e:
                 dlg = wx.MessageDialog(
@@ -441,9 +548,9 @@ class PanelizeDialog(wx.Dialog):
                 dlg.ShowModal()
                 dlg.Destroy()
             finally:
-                progressDlg.Hide()
-                progressDlg.Destroy()
-        pcbnew.Refresh()
+                self.progressDlg.Hide()
+                self.progressDlg.Destroy()
+                self.progressDlg = None
 
     def populateInitialValue(self, initialPreset=None):
         preset = loadPresetChain([":default"])
@@ -477,6 +584,7 @@ class PanelizeDialog(wx.Dialog):
         for name, section in self.sections.items():
             preset[name.lower()] = section.collectReleventPreset()
         del preset["input"]
+        del preset["output"]
         return preset
 
     def OnChange(self):
@@ -504,10 +612,17 @@ class PanelizeDialog(wx.Dialog):
             attrs = "; ".join(
                 [f"{key}: {value}" for key, value in values.items()])
             kikitCommand += f"    --{section} '{attrs}' \\\n"
+
         inputFilename = self.sections["Input"].items["Input file"].getValue()
         if len(inputFilename) == 0:
             inputFilename = "<missingInput>"
-        kikitCommand += f"    {inputFilename} panel.kicad_pcb"
+
+        outputFilename = self.sections["Output"].items["Output file"].getValue()
+        if len(outputFilename) == 0:
+            outputFilename = "<missingOutput>"
+
+        kikitCommand += f"    '{inputFilename}' '{outputFilename}'"
+
         return kikitCommand
 
     def _buildWindowsCommand(self, presetUpdates):
@@ -518,10 +633,16 @@ class PanelizeDialog(wx.Dialog):
             attrs = "; ".join(
                 [f"{key}: {value}" for key, value in values.items()])
             kikitCommand += f"    --{section} \"{attrs}\" ^\n"
+
         inputFilename = self.sections["Input"].items["Input file"].getValue()
         if len(inputFilename) == 0:
             inputFilename = "<missingInput>"
-        kikitCommand += f"    {inputFilename} panel.kicad_pcb"
+
+        outputFilename = self.sections["Output"].items["Output file"].getValue()
+        if len(outputFilename) == 0:
+            outputFilename = "<missingOutput>"
+
+        kikitCommand += f"    \"{inputFilename}\" \"{outputFilename}\""
         return kikitCommand
 
 
@@ -549,7 +670,7 @@ class PanelizeDialog(wx.Dialog):
                 defaultPreset = loadPresetChain([":default"])
                 preset = self.collectReleventPreset()
                 presetUpdates = presetDifferential(defaultPreset, preset)
-                with open(pathname, "w") as file:
+                with open(pathname, "w", encoding="utf-8") as file:
                     json.dump(presetUpdates, file, indent=4)
                 wx.MessageBox(f"Configuration exported to {pathname}", "Success",
                     style=wx.OK | wx.ICON_INFORMATION, parent=self)
@@ -565,9 +686,10 @@ class PanelizeDialog(wx.Dialog):
                 return
             pathname = fileDialog.GetPath()
             try:
-                with open(pathname, "r") as file:
+                with open(pathname, "r", encoding="utf-8") as file:
                     preset = json.load(file)
                     self.populateInitialValue(preset)
+                    self.OnChange()
             except Exception as e:
                 wx.MessageBox(f"Cannot load configuration: {e}", "Error",
                     style=wx.OK | wx.ICON_ERROR, parent=self)
@@ -588,6 +710,7 @@ class PanelizePlugin(pcbnew.ActionPlugin):
 
     def Run(self):
         try:
+            dialog = None
             if not self.dirty and not pcbnew.GetBoard().IsEmpty():
                 dlg = wx.MessageDialog(
                     None,
@@ -600,8 +723,7 @@ class PanelizePlugin(pcbnew.ActionPlugin):
                 dlg.Destroy()
                 if ret == wx.ID_NO:
                     return
-
-            dialog = PanelizeDialog(None, pcbnew.GetBoard(), self.preset)
+            dialog = initDialog(lambda: PanelizeDialog(None, pcbnew.GetBoard(), self.preset))
             dialog.ShowModal()
             self.preset = dialog.collectPreset(includeInput=True)
             self.dirty = self.dirty or dialog.dirty
@@ -611,8 +733,7 @@ class PanelizePlugin(pcbnew.ActionPlugin):
             dlg.ShowModal()
             dlg.Destroy()
         finally:
-            if "dialog" in locals():
-                dialog.Destroy()
+            destroyDialog(dialog)
 
 
 plugin = PanelizePlugin

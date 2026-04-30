@@ -5,9 +5,11 @@ body:
   attributes:
     label: Prerequisites
     options:
-    - label: I have read [FAQ](https://github.com/yaqwsx/KiKit/blob/master/doc/faq.md)
+    - label: I have read [FAQ](https://yaqwsx.github.io/KiKit/latest/faq/)
       required: true
-    - label: I use the KiKit at least 1.1.0 (older version are not supported)
+    - label: I have searched existing issues (including closed ones)
+      required: true
+    - label: I use KiKit at least version 1.8.0 (older version are not supported)
       required: true
 - type: input
   attributes:
@@ -17,7 +19,7 @@ body:
     required: true
 - type: input
   attributes:
-    label: KiCAD version
+    label: KiCAD version (only KiCAD 9 and 10 are supported)
     description: available in KiCAD under Help -> About KiCAD
   validations:
     required: true
@@ -34,9 +36,11 @@ body:
       A description of the bug. If applicable please specify what behavior do
       you expect and what behavior did you observe.
 
-      If you run into KiKit crashing, please rerun the command with `--debug:
-      'trace: true'` and include the output in the error log. Please, enclose
-      the log into a code block.
+      If you run into KiKit crashing, please rerun the command with `--debug
+      'trace: true'` (when using the panelize command) or with `--debug` (when
+      using any other command) and include the output in the error log. Please,
+      enclose the log into a code block. Not including the log might
+      significantly increase time for handling the issue.
 
       If applicable, add screenshots to explain your problem. Note that if file
       type is not supported by GitHub, you can put them in a ZIP archive.
@@ -48,7 +52,11 @@ body:
     description: >
       Please specify the steps to reproduce the issue. Do not forget to include
       the KiKit command and also, please include any input boards you use. If
-      the boards are confidential, please reach out to me via e-mail to discuss
-      details.
+      the boards are confidential, you can send them to email@honzamrazek.cz
+      with subject "KiKit issue files for #123".
+
+      Issues without included PCB will be probably ignored. Having to came up
+      with a specific inputs that reproduce the issue is a significant time
+      overhead and I prefer to spend this time on implementing new features.
   validations:
     required: true

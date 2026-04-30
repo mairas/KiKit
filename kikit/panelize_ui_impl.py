@@ -1,11 +1,12 @@
 from kikit import panelize
+from kikit.panel_features.copperFill import HatchedCopperFill, HexCopperFill, SolidCopperFill
 from kikit.panelize_ui import Section, PresetError
 from kikit.panelize import *
 from kikit.defs import Layer
 from shapely.geometry import box
 from kikit.plugin import HookPlugin
 from kikit.text import kikitTextVars
-from kikit.units import BaseValue
+from kikit.units import BaseValue, BaseAngle, PercentageValue
 from kikit.panelize_ui_sections import *
 from kikit.substrate import SubstrateNeighbors
 from kikit.common import resolveAnchor
@@ -31,7 +32,9 @@ def encodePreset(value):
         return getattr(value, "__kikit_preset_repr")
     if value is None:
         return "none"
-    if isinstance(value, BaseValue):
+    if isinstance(value, BaseValue) or isinstance(value, BaseAngle):
+        return str(value)
+    if isinstance(value, PercentageValue):
         return str(value)
     if isinstance(value, EDA_TEXT_HJUSTIFY_T) or isinstance(value, EDA_TEXT_VJUSTIFY_T):
         return writeJustify(value)
@@ -112,7 +115,7 @@ def loadPreset(path):
         if not os.path.exists(path):
             raise RuntimeError(f"Uknown built-in preset '{presetName}'")
     try:
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             preset = commentjson.load(f)
             validatePresetLayout(preset)
             return preset
@@ -184,11 +187,14 @@ def readSourceArea(specification, board):
             return expandRect(findBoardBoundingBox(board), tolerance)
         if type == "annotation":
             ref = specification["ref"]
-            return expandRect(extractSourceAreaByAnnotation(board, ref), tolerance)
+            if ref.strip() == "":
+                raise PresetError("When using source 'annotation' reference cannot be empty.")
+            layer = specification.get("layer", Layer.Edge_Cuts)
+            return expandRect(extractSourceAreaByAnnotation(board, ref, layer), tolerance)
         if type == "rectangle":
-            tl = wxPoint(specification["tlx"], specification["tly"])
-            br = wxPoint(specification["brx"], specification["bry"])
-            return expandRect(wxRect(tl, br), tolerance)
+            tl = VECTOR2I(specification["tlx"], specification["tly"])
+            br = VECTOR2I(specification["brx"], specification["bry"])
+            return expandRect(BOX2I(tl, (br - tl)), tolerance)
         raise PresetError(f"Unknown type '{type}' of source specification.")
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'source'")
@@ -241,18 +247,22 @@ def buildLayout(preset, panel, sourceBoard, sourceArea):
         if type == "grid":
             placementClass = getPlacementClass(layout["alternation"])
             placer = placementClass(
-                verSpace=layout["vspace"],
                 horSpace=layout["hspace"],
+                verSpace=layout["vspace"],
                 hbonewidth=layout["hbackbone"],
                 vbonewidth=layout["vbackbone"],
                 hboneskip=layout["hboneskip"],
-                vboneskip=layout["vboneskip"])
+                vboneskip=layout["vboneskip"],
+                hbonefirst=layout["hbonefirst"],
+                vbonefirst=layout["vbonefirst"],
+                hevendiff=layout["hevendiff"],
+                vevendiff=layout["vevendiff"])
             substrates = panel.makeGrid(
                 boardfile=sourceBoard, sourceArea=sourceArea,
-                rows=layout["rows"], cols=layout["cols"], destination=wxPointMM(0, 0),
+                rows=layout["rows"], cols=layout["cols"], destination=VECTOR2I(0, 0),
                 rotation=layout["rotation"], placer=placer,
                 netRenamePattern=layout["renamenet"], refRenamePattern=layout["renameref"],
-                bakeText=layout["baketext"])
+                bakeText=layout["baketext"], bakeRef=layout["bakeref"])
             framingSubstrates = dummyFramingSubstrate(substrates, preset)
             panel.buildPartitionLineFromBB(framingSubstrates)
             backboneCuts = buildBackBone(layout, panel, substrates, framing)
@@ -285,20 +295,20 @@ def buildTabs(preset, panel, substrates, boundarySubstrates):
             panel.buildTabAnnotationsFixed(properties["hcount"],
                 properties["vcount"], properties["hwidth"], properties["vwidth"],
                 properties["mindistance"], boundarySubstrates)
-            return panel.buildTabsFromAnnotations()
+            return panel.buildTabsFromAnnotations(properties["fillet"])
         if type == "spacing":
             panel.clearTabsAnnotations()
             panel.buildTabAnnotationsSpacing(properties["spacing"],
                 properties["hwidth"], properties["vwidth"], boundarySubstrates)
-            return panel.buildTabsFromAnnotations()
+            return panel.buildTabsFromAnnotations(properties["fillet"])
         if type == "corner":
             panel.clearTabsAnnotations()
             panel.buildTabAnnotationsCorners(properties["width"])
-            return panel.buildTabsFromAnnotations()
+            return panel.buildTabsFromAnnotations(properties["fillet"])
         if type == "full":
-            return panel.buildFullTabs(properties["cutout"])
+            return panel.buildFullTabs(properties["cutout"], properties["patchcorners"])
         if type == "annotation":
-            return panel.buildTabsFromAnnotations()
+            return panel.buildTabsFromAnnotations(properties["fillet"])
         if type == "plugin":
             pluginInst = properties["code"](preset, properties["arg"])
             return pluginInst.buildTabs(panel)
@@ -313,7 +323,8 @@ def buildBackBone(layout, panel, substrates, frameSpace):
     try:
         return panel.renderBackbone(layout["vbackbone"], layout["hbackbone"],
                                     layout["vbonecut"], layout["hbonecut"],
-                                    layout["vboneskip"], layout["hboneskip"])
+                                    layout["vboneskip"], layout["hboneskip"],
+                                    layout["vbonefirst"], layout["hbonefirst"])
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'layout'")
 
@@ -361,14 +372,22 @@ def makeCuts(properties, panel, cuts, ignoreOffset):
             return
         if type == "vcuts":
             panel.makeVCuts(cuts, properties["cutcurves"], offset)
-            panel.setVCutLayer(properties["layer"])
-            panel.setVCutClearance(properties["clearance"])
+            panel.vCutSettings.layer = properties["layer"]
+            panel.vCutSettings.clearance = properties["clearance"]
+            panel.vCutSettings.lineWidth = properties["linewidth"]
+            panel.vCutSettings.textThickness = properties["textthickness"]
+            panel.vCutSettings.textProlongation = properties["textprolongation"]
+            panel.vCutSettings.endProlongation = properties["endprolongation"]
+            panel.vCutSettings.textTemplate = properties["template"]
+            panel.vCutSettings.textOffset = properties["textoffset"]
+
         elif type == "mousebites":
             panel.makeMouseBites(cuts, properties["drill"],
                 properties["spacing"], offset, properties["prolong"])
         elif type == "layer":
             panel.makeCutsToLayer(cuts,
-                layer=properties["layer"], prolongation=properties["prolong"])
+                layer=properties["layer"], prolongation=properties["prolong"],
+                width=properties["linewidth"])
         else:
             raise PresetError(f"Unknown type '{type}' of cuts specification.")
     except KeyError as e:
@@ -418,19 +437,19 @@ def addFilletAndChamfer(preset, panel):
     """
     Add chamfer of frame based on the preset
     """
-    chamfer = preset["chamfer"]
-    if chamfer < 0:
-        raise PresetError(f"Invalid chamfer value specified: {chamfer}")
+    chamferWidth, chamferHeight = preset["chamferwidth"], preset["chamferheight"]
+    if chamferWidth < 0 or chamferHeight < 0:
+        raise PresetError(f"Invalid chamfer value specified: [{chamferWidth}, {chamferHeight}]")
     fillet = preset["fillet"]
     if fillet < 0:
         raise PresetError(f"Invalid fillet value specified: {fillet}")
-    if chamfer != 0 and fillet != 0:
+    if (chamferWidth != 0 or chamferHeight != 0) and fillet != 0:
         raise PresetError("You cannot specify both, chamfer and fillet. Set one of them to 0.")
 
     if fillet > 0:
         panel.addCornerFillets(fillet)
-    if chamfer > 0:
-        panel.addCornerChamfers(chamfer)
+    if chamferWidth > 0 or chamferHeight > 0:
+        panel.addCornerChamfers(chamferWidth, chamferHeight)
 
 
 def buildFraming(preset, panel):
@@ -443,17 +462,24 @@ def buildFraming(preset, panel):
         if type == "none":
             return []
         if type == "railstb":
-            panel.makeRailsTb(framingPreset["width"], framingPreset["mintotalheight"])
+            panel.makeRailsTb(framingPreset["width"],
+                framingPreset["mintotalheight"], framingPreset["maxtotalheight"],
+                framingPreset["mintotalwidth"], framingPreset["maxtotalwidth"],
+                vspace=framingPreset["vspace"])
             addFilletAndChamfer(framingPreset, panel)
             return []
         if type == "railslr":
-            panel.makeRailsLr(framingPreset["width"], framingPreset["mintotalwidth"])
+            panel.makeRailsLr(framingPreset["width"],
+                framingPreset["mintotalwidth"], framingPreset["maxtotalwidth"],
+                framingPreset["mintotalheight"], framingPreset["maxtotalheight"],
+                hspace=framingPreset["hspace"])
             addFilletAndChamfer(framingPreset, panel)
             return []
         if type == "frame":
-            cuts = panel.makeFrame(framingPreset["width"],
+            cuts = panel.makeFrame(framingPreset["width"], framingPreset["width"],
                 framingPreset["hspace"], framingPreset["vspace"],
-                framingPreset["mintotalwidth"], framingPreset["mintotalheight"])
+                framingPreset["mintotalwidth"], framingPreset["mintotalheight"],
+                framingPreset["maxtotalwidth"], framingPreset["maxtotalheight"])
             addFilletAndChamfer(framingPreset, panel)
             if framingPreset["cuts"] == "both":
                 return chain(*cuts)
@@ -463,9 +489,11 @@ def buildFraming(preset, panel):
                 return cuts[1]
             return []
         if type == "tightframe":
-            panel.makeTightFrame(framingPreset["width"], framingPreset["slotwidth"],
-                framingPreset["hspace"], framingPreset["vspace"],
-                framingPreset["mintotalwidth"], framingPreset["mintotalheight"])
+            panel.makeTightFrame(framingPreset["width"], framingPreset["width"],
+                framingPreset["slotwidth"],  framingPreset["hspace"],
+                framingPreset["vspace"], framingPreset["mintotalwidth"],
+                framingPreset["mintotalheight"], framingPreset["maxtotalwidth"],
+                framingPreset["maxtotalheight"])
             panel.boardSubstrate.removeIslands()
             addFilletAndChamfer(framingPreset, panel)
             return []
@@ -475,6 +503,34 @@ def buildFraming(preset, panel):
         raise PresetError(f"Unknown type '{type}' of frame specification.")
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'framing'")
+
+def buildTabFillets(preset, panel, preFrameSubstrate):
+    """
+    Apply reverse tab fillets where tabs meet the support structure
+    (backbones + frame). The support structure is computed from:
+    - Frame geometry: diff of boardSubstrate before/after framing
+    - Backbone geometry: stored during renderBackbone
+    """
+    # Local imports to avoid circular dependency (panelize_ui_impl <-> panelize)
+    from kikit.panelize import addFrameFillets
+    import shapely.ops
+
+    fillet = preset["tabs"].get("fillet", 0)
+    if fillet == 0:
+        return
+
+    supportParts = []
+    frameGeometry = panel.boardSubstrate.substrates.difference(preFrameSubstrate)
+    if not frameGeometry.is_empty:
+        supportParts.append(frameGeometry)
+    if panel.backbonePieces:
+        supportParts.append(shapely.ops.unary_union(panel.backbonePieces))
+    if not supportParts:
+        return
+
+    support = shapely.ops.unary_union(supportParts)
+    filletedSupport = addFrameFillets(support, panel.substrates, fillet, panel)
+    panel.boardSubstrate.union(filletedSupport)
 
 def buildTooling(preset, panel):
     """
@@ -491,11 +547,12 @@ def buildTooling(preset, panel):
         hoffset, voffset = toolingPreset["hoffset"], toolingPreset["voffset"]
         diameter = toolingPreset["size"]
         paste = toolingPreset["paste"]
+        soldermaskmargin = toolingPreset["soldermaskmargin"]
         if type == "3hole":
-            panel.addCornerTooling(3, hoffset, voffset, diameter, paste)
+            panel.addCornerTooling(3, hoffset, voffset, diameter, paste, soldermaskmargin)
             return
         if type == "4hole":
-            panel.addCornerTooling(4, hoffset, voffset, diameter, paste)
+            panel.addCornerTooling(4, hoffset, voffset, diameter, paste, soldermaskmargin)
             return
         raise PresetError(f"Unknown type '{type}' of tooling specification.")
     except KeyError as e:
@@ -515,11 +572,12 @@ def buildFiducials(preset, panel):
             return pluginInst.buildFiducials(panel)
         hoffset, voffset = fidPreset["hoffset"], fidPreset["voffset"]
         coppersize, opening = fidPreset["coppersize"], fidPreset["opening"]
+        paste = fidPreset["paste"]
         if type == "3fid":
-            panel.addCornerFiducials(3, hoffset, voffset, coppersize, opening)
+            panel.addCornerFiducials(3, hoffset, voffset, coppersize, opening, paste)
             return
         if type == "4fid":
-            panel.addCornerFiducials(4, hoffset, voffset, coppersize, opening)
+            panel.addCornerFiducials(4, hoffset, voffset, coppersize, opening, paste)
             return
         raise PresetError(f"Unknown type '{type}' of fiducial specification.")
     except KeyError as e:
@@ -543,7 +601,7 @@ def buildText(preset, panel):
             raise RuntimeError(f"Unknown variable {e} in text:\n{preset['text']}") from None
         if type == "simple":
             origin = resolveAnchor(preset["anchor"])(panel.boardSubstrate.boundingBox())
-            origin += wxPoint(preset["hoffset"], preset["voffset"])
+            origin += VECTOR2I(preset["hoffset"], preset["voffset"])
 
             panel.addText(
                 text=text,
@@ -569,20 +627,29 @@ def buildCopperfill(preset, panel):
         if type == "none":
             return
         if type == "solid":
-            panel.copperFillNonBoardAreas(
+            panel.apply(SolidCopperFill(
                 clearance=preset["clearance"],
+                edgeclearance=preset["edgeclearance"],
                 layers=preset["layers"],
-                hatched=False
-            )
+            ))
         if type == "hatched":
-            panel.copperFillNonBoardAreas(
-                    clearance=preset["clearance"],
-                    layers=preset["layers"],
-                    hatched=True,
-                    strokeWidth=preset["width"],
-                    strokeSpacing=preset["spacing"],
-                    orientation=preset["orientation"]
-            )
+            panel.apply(HatchedCopperFill(
+                clearance=preset["clearance"],
+                edgeclearance=preset["edgeclearance"],
+                layers=preset["layers"],
+                strokeWidth=preset["width"],
+                strokeSpacing=preset["spacing"],
+                orientation=preset["orientation"]
+            ))
+        if type == "hex":
+            panel.apply(HexCopperFill(
+                clearance=preset["clearance"],
+                edgeclearance=preset["edgeclearance"],
+                layers=preset["layers"],
+                diameter=preset["diameter"],
+                space=preset["spacing"],
+                threshold=preset["threshold"]
+            ))
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'postprocessing'")
 
@@ -594,14 +661,21 @@ def buildPostprocessing(preset, panel):
         type = preset["type"]
         if type != "auto":
             raise PresetError(f"Unknown type '{type}' of postprocessing specification.")
+        if preset["millradius"] > 0 and preset["millradiusouter"] > 0:
+            raise PresetError("You cannot specify both, millradius and millradiusouter")
         if preset["millradius"] > 0:
             panel.addMillFillets(preset["millradius"])
+        if preset["millradiusouter"] > 0:
+            panel.addTabMillFillets(preset["millradiusouter"])
         if preset["copperfill"]:
             panel.copperFillNonBoardAreas()
         if preset["origin"]:
-            origin = resolveAnchor(preset["origin"])(panel.boardSubstrate.boundingBox())
+            bBox = panel.boardSubstrate.boundingBox()
+            origin = resolveAnchor(preset["origin"])(bBox)
             panel.setAuxiliaryOrigin(origin)
             panel.setGridOrigin(origin)
+        if preset["dimensions"]:
+            panel.addPanelDimensions(Layer.Dwgs_User, fromMm(5))
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'postprocessing'")
 
@@ -631,6 +705,8 @@ def buildDebugAnnotation(preset, panel):
             panel.debugRenderBackboneLines()
         if preset["drawboxes"]:
             panel.debugRenderBoundingBoxes()
+        if preset["drawTabFillet"]:
+            panel.debugRenderTabFillet()
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'debug'")
 
@@ -640,8 +716,12 @@ def positionPanel(preset, panel):
     Position the panel on the paper
     """
     try:
-        origin = resolveAnchor(preset["anchor"])(panel.boardSubstrate.boundingBox())
-        translateVec = (-origin[0] + preset["posx"], -origin[1] + preset["posy"])
+        bBox = panel.boardSubstrate.boundingBox()
+        pageSize = panel.getPageDimensions()
+        posx = preset["posx"] * pageSize[0] if isinstance(preset["posx"], PercentageValue) else preset["posx"]
+        posy = preset["posy"] * pageSize[1] if isinstance(preset["posy"], PercentageValue) else preset["posy"]
+        origin = resolveAnchor(preset["anchor"])(bBox)
+        translateVec = (-origin[0] + posx, -origin[1] + posy)
         panel.translate(translateVec)
     except KeyError as e:
         raise PresetError(f"Missing parameter '{e}' in section 'page'")

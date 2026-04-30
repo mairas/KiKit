@@ -1,21 +1,24 @@
 # Based on https://github.com/KiCad/kicad-source-mirror/blob/master/demos/python_scripts_examples/gen_gerber_and_drill_files_board.py
 import sys
 import os
-from pcbnewTransition import pcbnew
+import pcbnew
 from pcbnew import *
+from kikit.pcbnew_utils import DXF_UNITS_MM
+
+from kikit.defs import Layer
 
 fullGerberPlotPlan = [
     # name, id, comment
-    ("CuTop", F_Cu, "Top layer"),
-    ("CuBottom", B_Cu, "Bottom layer"),
-    ("PasteBottom", B_Paste, "Paste Bottom"),
-    ("PasteTop", F_Paste, "Paste top"),
-    ("SilkTop", F_SilkS, "Silk top"),
-    ("SilkBottom", B_SilkS, "Silk top"),
-    ("MaskBottom", B_Mask, "Mask bottom"),
-    ("MaskTop", F_Mask, "Mask top"),
-    ("EdgeCuts", Edge_Cuts, "Edges"),
-    ("CmtUser", Cmts_User, "V-CUT")
+    ("CuTop", Layer.F_Cu, "Top layer"),
+    ("CuBottom", Layer.B_Cu, "Bottom layer"),
+    ("PasteBottom", Layer.B_Paste, "Paste Bottom"),
+    ("PasteTop", Layer.F_Paste, "Paste top"),
+    ("SilkTop", Layer.F_SilkS, "Silk top"),
+    ("SilkBottom", Layer.B_SilkS, "Silk top"),
+    ("MaskBottom", Layer.B_Mask, "Mask bottom"),
+    ("MaskTop", Layer.F_Mask, "Mask top"),
+    ("EdgeCuts", Layer.Edge_Cuts, "Edges"),
+    ("CmtUser", Layer.Cmts_User, "V-CUT")
 ]
 
 exportSettingsJlcpcb = {
@@ -24,7 +27,8 @@ exportSettingsJlcpcb = {
     "ExcludeEdgeLayer": True,
     "MinimalHeader": False,
     "NoSuffix": False,
-    "MergeNPTH": True,
+    "MergeNPTH": False,
+    "MapFileFormat": PLOT_FORMAT_GERBER,
     "ZerosFormat": GENDRILL_WRITER_BASE.DECIMAL_FORMAT,
     "SubstractMaskFromSilk": True
 }
@@ -36,6 +40,7 @@ exportSettingsPcbway = {
     "MinimalHeader": True,
     "NoSuffix": True,
     "MergeNPTH": False,
+    "MapFileFormat": PLOT_FORMAT_PDF,
     "ZerosFormat": GENDRILL_WRITER_BASE.SUPPRESS_LEADING,
 }
 
@@ -46,15 +51,25 @@ exportSettingsOSHPark = {
     "MinimalHeader": False,
     "NoSuffix": False,
     "MergeNPTH": True,
+    "MapFileFormat": PLOT_FORMAT_PDF,
     "ZerosFormat": GENDRILL_WRITER_BASE.DECIMAL_FORMAT,
 }
 
 
 def hasCopper(plotPlan):
     for _, layer, _ in plotPlan:
-        if layer in [F_Cu, B_Cu]:
+        if layer in [Layer.F_Cu, Layer.B_Cu]:
             return True
     return False
+
+def setExcludeEdgeLayer(plotOptions, excludeEdge):
+    try:
+        plotOptions.SetExcludeEdgeLayer(excludeEdge)
+    except AttributeError:
+        if excludeEdge:
+            plotOptions.SetLayerSelection(LSET())
+        else:
+            plotOptions.SetLayerSelection(LSET(Layer.Edge_Cuts))
 
 def gerberImpl(boardfile, outputdir, plot_plan=fullGerberPlotPlan, drilling=True, settings=exportSettingsJlcpcb):
     """
@@ -85,15 +100,14 @@ def gerberImpl(boardfile, outputdir, plot_plan=fullGerberPlotPlan, drilling=True
     popt.SetIncludeGerberNetlistInfo(True)
     popt.SetCreateGerberJobFile(True)
     popt.SetUseGerberProtelExtensions(settings["UseGerberProtelExtensions"])
-    popt.SetExcludeEdgeLayer(settings["ExcludeEdgeLayer"])
+    setExcludeEdgeLayer(popt, settings["ExcludeEdgeLayer"])
     popt.SetScale(1)
     popt.SetUseAuxOrigin(settings["UseAuxOrigin"])
     popt.SetUseGerberX2format(False)
-    popt.SetDrillMarksType(0) # NO_DRILL_SHAPE
 
     # This by gerbers only
     popt.SetSubtractMaskFromSilk(False)
-    popt.SetDrillMarksType(PCB_PLOT_PARAMS.NO_DRILL_SHAPE)
+    popt.SetDrillMarksType(pcbnew.DRILL_MARKS_NO_DRILL_SHAPE)
     popt.SetSkipPlotNPTH_Pads(False)
 
     # prepare the gerber job file
@@ -110,19 +124,18 @@ def gerberImpl(boardfile, outputdir, plot_plan=fullGerberPlotPlan, drilling=True
         pctl.OpenPlotfile(suffix, PLOT_FORMAT_GERBER, comment)
         jobfile_writer.AddGbrFile(id, os.path.basename(pctl.GetPlotFileName()))
         if pctl.PlotLayer() == False:
-            print("plot error")
+            raise RuntimeError("KiCAD plot error")
 
     if hasCopper(plot_plan):
         #generate internal copper layers, if any
-        lyrcnt = board.GetCopperLayerCount()
-        for innerlyr in range (1, lyrcnt - 1):
+        for i, layer in enumerate(Layer.innerCu(board.GetCopperLayerCount())):
             popt.SetSkipPlotNPTH_Pads(True)
-            pctl.SetLayer(innerlyr)
-            lyrname = "" if settings["NoSuffix"] else 'inner{}'.format(innerlyr)
-            pctl.OpenPlotfile(lyrname, PLOT_FORMAT_GERBER, "inner")
-            jobfile_writer.AddGbrFile(innerlyr, os.path.basename(pctl.GetPlotFileName()))
+            pctl.SetLayer(layer)
+            layerName = "" if settings["NoSuffix"] else f"inner{i + 1}"
+            pctl.OpenPlotfile(layerName, PLOT_FORMAT_GERBER, "inner")
+            jobfile_writer.AddGbrFile(layer, os.path.basename(pctl.GetPlotFileName()))
             if pctl.PlotLayer() == False:
-                print("plot error")
+                raise RuntimeError("KiCAD plot error")
 
     # At the end you have to close the last plot, otherwise you don't know when
     # the object will be recycled!
@@ -132,14 +145,15 @@ def gerberImpl(boardfile, outputdir, plot_plan=fullGerberPlotPlan, drilling=True
         # Fabricators need drill files.
         # sometimes a drill map file is asked (for verification purpose)
         drlwriter = EXCELLON_WRITER(board)
-        drlwriter.SetMapFileFormat(PLOT_FORMAT_PDF)
+        mapFmt = settings['MapFileFormat']
+        drlwriter.SetMapFileFormat(mapFmt)
 
         mirror = False
         minimalHeader = settings["MinimalHeader"]
         if settings["UseAuxOrigin"]:
             offset = board.GetDesignSettings().GetAuxOrigin()
         else:
-            offset = wxPoint(0,0)
+            offset = VECTOR2I(0, 0)
 
         # False to generate 2 separate drill files (one for plated holes, one for non plated holes)
         # True to generate only one drill file
@@ -170,10 +184,11 @@ def pasteDxfExport(board, plotDir):
     popt.SetAutoScale(False)
     popt.SetScale(1)
     popt.SetMirror(False)
-    popt.SetExcludeEdgeLayer(True)
+    setExcludeEdgeLayer(popt, True)
     popt.SetScale(1)
-    popt.SetDXFPlotUnits(DXF_UNITS_MILLIMETERS)
+    popt.SetDXFPlotUnits(DXF_UNITS_MM)
     popt.SetDXFPlotPolygonMode(False)
+    popt.SetDrillMarksType(DRILL_MARKS_NO_DRILL_SHAPE)
 
     plot_plan = [
         # name, id, comment

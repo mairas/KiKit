@@ -1,4 +1,8 @@
+import traceback
+import sys
 import click
+
+from .common import execute_with_debug
 
 def fabCommand(f):
     """
@@ -12,6 +16,8 @@ def fabCommand(f):
         help="Run DRC check before building the output.")(f)
     f = click.option("--nametemplate", default="{}",
         help="Template for naming the output files.")(f)
+    f = click.option("--debug", is_flag=True, default=False,
+        help="Print extra debugging information")(f)
     return f
 
 @click.command()
@@ -25,6 +31,7 @@ def fabCommand(f):
     help="Comma separated list of component fields with the correction value. First existing field is used")
 @click.option("--correctionpatterns", type=click.Path(dir_okay=False))
 @click.option("--missingError/--missingWarn", help="If a non-ignored component misses LCSC field, fail")
+@click.option("--autoname/--no-autoname", is_flag=True, help="Automatically name the output files based on the board name")
 def jlcpcb(**kwargs):
     """
     Prepare fabrication files for JLCPCB including their assembly service
@@ -32,15 +39,7 @@ def jlcpcb(**kwargs):
     from kikit.fab import jlcpcb
     from kikit.common import fakeKiCADGui
     app = fakeKiCADGui()
-
-    try:
-        return jlcpcb.exportJlcpcb(**kwargs)
-    except Exception as e:
-        import sys
-        sys.stderr.write("An error occurred: " + str(e) + "\n")
-        sys.stderr.write("No output files produced\n")
-        sys.exit(1)
-
+    return execute_with_debug(jlcpcb.exportJlcpcb, kwargs)
 
 @click.command()
 @fabCommand
@@ -72,14 +71,7 @@ def pcbway(**kwargs):
     from kikit.fab import pcbway
     from kikit.common import fakeKiCADGui
     app = fakeKiCADGui()
-
-    try:
-        return pcbway.exportPcbway(**kwargs)
-    except Exception as e:
-        import sys
-        sys.stderr.write("An error occurred: " + str(e) + "\n")
-        sys.stderr.write("No output files produced\n")
-        sys.exit(1)
+    return execute_with_debug(pcbway.exportPcbway, kwargs)
 
 
 @click.command()
@@ -91,15 +83,34 @@ def oshpark(**kwargs):
     from kikit.fab import oshpark
     from kikit.common import fakeKiCADGui
     app = fakeKiCADGui()
+    return execute_with_debug(oshpark.exportOSHPark, kwargs)
 
-    try:
-        return oshpark.exportOSHPark(**kwargs)
-    except Exception as e:
-        import sys
-        sys.stderr.write("An error occurred: " + str(e) + "\n")
-        sys.stderr.write("No output files produced\n")
-        sys.exit(1)
+@click.command()
+@fabCommand
+@click.option("--schematic", type=click.Path(dir_okay=False), help="Board schematics (required for assembly files)")
+@click.option("--ignore", type=str, default="", help="Comma separated list of designators to exclude from SMT assembly")
+@click.option("--corrections", type=str, default="YY1_CORRECTION",
+    help="Comma separated list of component fields with the correction value. First existing field is used")
+@click.option("--correctionpatterns", type=click.Path(dir_okay=False))
+def neodenyy1(**kwargs):
+    """
+    Prepare fabrication files for Neoden YY1
+    """
+    from kikit.fab import neodenyy1
+    from kikit.common import fakeKiCADGui
+    app = fakeKiCADGui()
+    return execute_with_debug(neodenyy1.exportNeodenYY1, kwargs)
 
+@click.command()
+@fabCommand
+def openpnp(**kwargs):
+    """
+    Prepare fabrication files for OpenPnP
+    """
+    from kikit.fab import openpnp
+    from kikit.common import fakeKiCADGui
+    app = fakeKiCADGui()
+    return execute_with_debug(openpnp.exportOpenPnp, kwargs)
 
 @click.group()
 def fab():
@@ -111,3 +122,5 @@ def fab():
 fab.add_command(jlcpcb)
 fab.add_command(pcbway)
 fab.add_command(oshpark)
+fab.add_command(neodenyy1)
+fab.add_command(openpnp)

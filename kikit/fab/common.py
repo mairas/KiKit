@@ -1,19 +1,18 @@
 import csv
 from dataclasses import dataclass
+from enum import Enum
 import re
 from typing import OrderedDict
-from pcbnewTransition import pcbnew, isV6
+from kikit.project import KiCADProject
+import pcbnew
 from math import sin, cos, radians
 from kikit.common import *
 from kikit.defs import MODULE_ATTR_T
 from kikit.drc_ui import ReportLevel
 from kikit import drc
 from kikit import eeschema, eeschema_v6
+from kikit.text import kikitTextVars
 import sys
-
-if isV6():
-    from kikit import eeschema_v6 # import getField, getUnit, getReference
-from kikit import eeschema #import getField, getUnit, getReference
 
 # A user can still supply v5 schematics even when we run v6, therefore,
 # we have to load the correct schematics and provide the right getters
@@ -39,10 +38,7 @@ def getReference(component):
         return eeschema_v6.getReference(component)
     return eeschema.getReference(component)
 
-
 def ensurePassingDrc(board):
-    if not isV6():
-        return # v5 cannot check DRC
     failed = drc.runImpl(board,
         useMm=True,
         ignoreExcluded=True,
@@ -62,6 +58,10 @@ def hasNonSMDPins(footprint):
 class FormatError(Exception):
     pass
 
+class FootprintOrientationHandling(Enum):
+    KiCad = 0
+    MirrorBottom = 1
+
 @dataclass
 class CorrectionPattern:
     """Single correction pattern to match a component against."""
@@ -80,20 +80,32 @@ def layerToSide(layer):
 
 def footprintPosition(footprint, placeOffset, compensation):
     pos = footprint.GetPosition() - placeOffset
-    angle = -radians(footprint.GetOrientation() / 10.0)
+    angle = -footprint.GetOrientation().AsRadians()
     x = compensation[0] * cos(angle) - compensation[1] * sin(angle)
     y = compensation[0] * sin(angle) + compensation[1] * cos(angle)
-    pos += wxPoint(fromMm(x), fromMm(y))
+    pos += VECTOR2I(fromMm(x), fromMm(y))
     return pos
 
-def footprintOrientation(footprint, compensation):
-    return (footprint.GetOrientation() / 10 + compensation[2]) % 360
+def footprintOrientation(footprint, compensation, orientation: FootprintOrientationHandling = FootprintOrientationHandling.KiCad):
+    if orientation == FootprintOrientationHandling.KiCad:
+        return (footprint.GetOrientation().AsDegrees() + compensation[2]) % 360
+    if orientation == FootprintOrientationHandling.MirrorBottom:
+        if layerToSide(footprint.GetLayer()) == "B":
+            return (180 - footprint.GetOrientation().AsDegrees() + compensation[2]) % 360
+        else:
+            return (footprint.GetOrientation().AsDegrees() + compensation[2]) % 360
+
+    raise AssertionError("Invalid orientation handling")
 
 def parseCompensation(compensation):
-    comps = [float(x) for x in compensation.split(";")]
-    if len(comps) != 3:
-        raise FormatError(f"Invalid format of compensation '{compensation}'")
-    return comps
+    compParts = compensation.split(";")
+    if len(compParts) != 3:
+        raise FormatError(f"Invalid format of compensation '{compensation}' – there should be 3 parts, got {len(compParts)}")
+    try:
+        comps = [float(x) for x in compParts]
+        return comps
+    except Exception:
+        raise FormatError(f"Invalid format of compensation '{compensation}' – items are not numbers") from None
 
 def defaultFootprintX(footprint, placeOffset, compensation):
     # Overwrite when footprint requires mirrored X when components are on the bottom side
@@ -103,10 +115,7 @@ def defaultFootprintY(footprint, placeOffset, compensation):
     return -toMm(footprintPosition(footprint, placeOffset, compensation)[1])
 
 def excludeFromPos(footprint):
-    if isV6():
-        return footprint.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_POS_FILES
-    else:
-        return footprint.GetAttributes() & MODULE_ATTR_T.MOD_VIRTUAL
+    return footprint.GetAttributes() & pcbnew.FP_EXCLUDE_FROM_POS_FILES
 
 def readCorrectionPatterns(filename):
     """
@@ -121,7 +130,7 @@ def readCorrectionPatterns(filename):
     """
     corrections = OrderedDict()
     correctionPatterns = []
-    with open(filename) as csvfile:
+    with open(filename, encoding="utf-8") as csvfile:
         sample = csvfile.read(1024)
         dialect = csv.Sniffer().sniff(sample)
         has_header = csv.Sniffer().has_header(sample)
@@ -153,9 +162,12 @@ def applyCorrectionPattern(correctionPatterns, footprint):
             return (corpat.x_correction, corpat.y_correction, corpat.rotation)
     return (0, 0, 0)
 
+def noFilter(footprint):
+    return True
+
 def collectPosData(board, correctionFields, posFilter=lambda x : True,
                    footprintX=defaultFootprintX, footprintY=defaultFootprintY, bom=None,
-                   correctionFile=None):
+                   correctionFile=None, orientationHandling: FootprintOrientationHandling = FootprintOrientationHandling.KiCad):
     """
     Extract position data of the footprints.
 
@@ -201,13 +213,13 @@ def collectPosData(board, correctionFields, posFilter=lambda x : True,
              footprintX(footprint, placeOffset, getCompensation(footprint)),
              footprintY(footprint, placeOffset, getCompensation(footprint)),
              layerToSide(footprint.GetLayer()),
-             footprintOrientation(footprint, getCompensation(footprint))) for footprint in footprints]
+             footprintOrientation(footprint, getCompensation(footprint), orientationHandling)) for footprint in footprints]
 
 def posDataToFile(posData, filename):
-    with open(filename, "w", newline="") as csvfile:
+    with open(filename, "w", newline="", encoding="utf-8") as csvfile:
         writer = csv.writer(csvfile)
         writer.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
-        for line in sorted(posData, key=lambda x: x[0]):
+        for line in sorted(posData, key=lambda x: naturalComponentKey(x[0])):
             line = list(line)
             for i in [1, 2, 4]:
                 line[i] = f"{line[i]:.2f}" # Most Fab houses expect only 2 decimal digits
@@ -226,3 +238,16 @@ def ensureValidSch(filename):
 def ensureValidBoard(filename):
     if not isValidBoardPath(filename):
         raise RuntimeError(f"The path {filename} is not a valid KiCAD PCB file")
+
+def expandNameTemplate(template: str, filetype: str, board: pcbnew.BOARD) -> str:
+    if re.findall(r"\{.*\}", template) == []:
+        raise RuntimeError(f"The filename template '{template} must contain at least one variable name")
+    textVars = kikitTextVars(board, KiCADProject(board.GetFileName()).textVars)
+    try:
+        return template.format(filetype, **textVars)
+    except KeyError as e:
+        raise RuntimeError(f"Unknown variable {e} in --nametemplate: {template}")
+
+def naturalComponentKey(reference: str) -> Tuple[str, int]:
+    text, num = splitOnReverse(reference, lambda x: x.isdigit())
+    return str(text), int(num)
