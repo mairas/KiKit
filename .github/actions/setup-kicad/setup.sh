@@ -3,31 +3,37 @@
 set -e
 
 case $1 in
-  'v5')
-    sudo add-apt-repository --yes ppa:kicad/kicad-5.1-releases
+  'v9')
+    sudo add-apt-repository --yes ppa:kicad/kicad-9.0-releases
     sudo apt-get update
     sudo apt-get install --yes --no-install-recommends kicad
+    echo "PYTHONPATH=/usr/lib/kicad/lib/python3/dist-packages/:/usr/lib/kicad/local/lib/python3.10/dist-packages:/usr/lib/kicad/local/lib/python3.11/dist-packages:/usr/lib/kicad/local/lib/python3.12/dist-packages" >> $GITHUB_ENV
+    echo "LD_LIBRARY_PATH=/usr/lib/kicad/lib/x86_64-linux-gnu:/usr/lib/kicad/lib/" >> $GITHUB_ENV
     ;;
-
-  'v6')
-    sudo add-apt-repository --yes ppa:kicad/kicad-6.0-releases
+  'v9-testing')
+    sudo add-apt-repository --yes ppa:kicad/kicad-9.0-nightly
     sudo apt-get update
     sudo apt-get install --yes --no-install-recommends kicad
+    echo "PYTHONPATH=/usr/lib/kicad/lib/python3/dist-packages/:/usr/lib/kicad/local/lib/python3.10/dist-packages:/usr/lib/kicad/local/lib/python3.11/dist-packages:/usr/lib/kicad/local/lib/python3.12/dist-packages" >> $GITHUB_ENV
+    echo "LD_LIBRARY_PATH=/usr/lib/kicad/lib/x86_64-linux-gnu:/usr/lib/kicad/lib/" >> $GITHUB_ENV
     ;;
-
-  'nightly')
-    sudo add-apt-repository --yes ppa:kicad/kicad-dev-nightly
+  'v10')
+    sudo add-apt-repository --yes ppa:kicad/kicad-10.0-releases
     sudo apt-get update
-    sudo apt-get install --yes --no-install-recommends kicad-nightly
-    echo "PYTHONPATH=/usr/lib/kicad-nightly/lib/python3/dist-packages/" >> $GITHUB_ENV
-    echo "LD_LIBRARY_PATH=/usr/lib/kicad-nightly/lib/x86_64-linux-gnu:/usr/lib/kicad-nightly/lib/" >> $GITHUB_ENV
-    for bin in kicad pcbnew eeschema; do
-        sudo ln -s /usr/bin/${bin}-nightly /usr/bin/${bin}
-    done
+    sudo apt-get install --yes --no-install-recommends kicad
+    echo "PYTHONPATH=/usr/lib/kicad/lib/python3/dist-packages/:/usr/lib/kicad/local/lib/python3.10/dist-packages:/usr/lib/kicad/local/lib/python3.11/dist-packages:/usr/lib/kicad/local/lib/python3.12/dist-packages" >> $GITHUB_ENV
+    echo "LD_LIBRARY_PATH=/usr/lib/kicad/lib/x86_64-linux-gnu:/usr/lib/kicad/lib/" >> $GITHUB_ENV
+    ;;
+  'v10-testing')
+    sudo add-apt-repository --yes ppa:kicad/kicad-10.0-nightly
+    sudo apt-get update
+    sudo apt-get install --yes --no-install-recommends kicad
+    echo "PYTHONPATH=/usr/lib/kicad/lib/python3/dist-packages/:/usr/lib/kicad/local/lib/python3.10/dist-packages:/usr/lib/kicad/local/lib/python3.11/dist-packages:/usr/lib/kicad/local/lib/python3.12/dist-packages" >> $GITHUB_ENV
+    echo "LD_LIBRARY_PATH=/usr/lib/kicad/lib/x86_64-linux-gnu:/usr/lib/kicad/lib/" >> $GITHUB_ENV
     ;;
 
   *)
-    echo "Invalid version '$1' passed. Only 'v5', 'v6' and 'nightly' supported" >&2
+    echo "Invalid version '$1' passed. Only 'v9', 'v9-testing', 'v10' and 'v10-testing' supported" >&2
     exit 1
     ;;
 esac

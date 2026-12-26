@@ -1,10 +1,12 @@
 from __future__ import annotations
-from typing import List, Optional, Tuple, Union
+import sys
+import traceback
+from typing import List, Optional, Tuple, Union, Callable
 from kikit.defs import Layer
 from kikit.typing import Box
-from pcbnewTransition import pcbnew, isV6
-from kikit.intervals import Interval, AxialLine
-from pcbnew import wxPoint, wxRect, EDA_RECT
+import pcbnew
+from pcbnew import BOX2I, VECTOR2I, EDA_ANGLE
+from kikit.intervals import AxialLine
 import os
 from itertools import product, chain, islice
 import numpy as np
@@ -17,30 +19,33 @@ SHP_EPSILON = pcbnew.FromMM(0.001) # Common factor of enlarging substrates to
                                    # cover up numerical imprecisions of Shapely
 
 KiLength = int
-KiAngle = int
-KiKitPoint = Union[pcbnew.wxPoint, Tuple[int, int]]
+KiAngle = EDA_ANGLE
+KiPoint = VECTOR2I
 
-def fromDegrees(angle):
-    return angle * 10
+def fromDegrees(angle: Union[float,int]) -> KiAngle:
+    """Convert angle in degrees to Kicad angle representation"""
+    return EDA_ANGLE(angle, pcbnew.DEGREES_T)
 
-def fromKicadAngle(angle):
-    return angle / 10
-
-def fromMm(mm):
+def fromMm(mm: float) -> KiLength:
     """Convert millimeters to KiCAD internal units"""
     return pcbnew.FromMM(mm)
 
-def toMm(kiUnits):
+def toMm(kiUnits: KiLength) -> float:
     """Convert KiCAD internal units to millimeters"""
     return pcbnew.ToMM(int(kiUnits))
 
-def fitsIn(what: Union[wxRect, wxPoint, EDA_RECT], where: wxRect) -> bool:
+def toKiCADPoint(p) -> KiPoint:
+    """Convert tuple or array like objects to KiCAD point (VECTOR2I)"""
+    assert len(p) == 2
+    return VECTOR2I(*[int(x) for x in p])
+
+def fitsIn(what: Union[BOX2I, VECTOR2I], where: BOX2I) -> bool:
     """
-    Return true iff 'what' (wxRect or wxPoint) is fully contained in 'where'
-    (wxRect)
+    Return true iff 'what' (BOX2I or VECTOR2I) is fully contained in 'where'
+    (BOX2I)
     """
-    assert isinstance(what, (wxRect, EDA_RECT, wxPoint))
-    if isinstance(what, wxPoint):
+    assert isinstance(what, (BOX2I, VECTOR2I, pcbnew.wxPoint))
+    if isinstance(what, (VECTOR2I, pcbnew.wxPoint)):
         return (what[0] >= where.GetX() and
                 what[0] <= where.GetX() + where.GetWidth() and
                 what[1] >= where.GetY() and
@@ -52,15 +57,12 @@ def fitsIn(what: Union[wxRect, wxPoint, EDA_RECT], where: wxRect) -> bool:
                 what.GetY() + what.GetHeight() <= where.GetY() + where.GetHeight())
 
 def combineBoundingBoxes(a, b):
-    """ Retrun wxRect as a combination of source bounding boxes """
+    """ Retrun BOX2I as a combination of source bounding boxes """
     x1 = min(a.GetX(), b.GetX())
     y1 = min(a.GetY(), b.GetY())
     x2 = max(a.GetX() + a.GetWidth(), b.GetX() + b.GetWidth())
     y2 = max(a.GetY() + a.GetHeight(), b.GetY() + b.GetHeight())
-    # Beware that we cannot use the following code! It will add 1 to width and
-    # height. See https://github.com/wxWidgets/wxWidgets/blob/e43895e5317a1e82e295788264553d9839190337/src/common/gdicmn.cpp#L94-L114
-    # return wxRect(topLeft, bottomRight)
-    return wxRect(x1, y1, x2 - x1, y2 - y1)
+    return BOX2I(toKiCADPoint((x1, y1)), toKiCADPoint((x2 - x1, y2 - y1)))
 
 def collectEdges(board, layerId, sourceArea=None):
     """ Collect edges in sourceArea on given layer including footprints """
@@ -68,7 +70,9 @@ def collectEdges(board, layerId, sourceArea=None):
     for edge in chain(board.GetDrawings(), *[m.GraphicalItems() for m in board.GetFootprints()]):
         if edge.GetLayer() != layerId:
             continue
-        if isV6() and isinstance(edge, pcbnew.PCB_DIMENSION_BASE):
+        if isinstance(edge, pcbnew.PCB_DIMENSION_BASE):
+            continue
+        if isinstance(edge, pcbnew.PCB_TEXT):
             continue
         if not sourceArea or fitsIn(edge.GetBoundingBox(), sourceArea):
             edges.append(edge)
@@ -83,6 +87,19 @@ def collectFootprints(boardCollection, sourceArea):
     Returns a list of board footprints Which origin fits inside the source area.
     """
     return list([x for x in boardCollection if fitsIn(x.GetPosition(), sourceArea)])
+
+def collectZones(boardCollection, sourceArea):
+    """
+    Returns a list of board zones which centroid fits inside the source area.
+    """
+    def zoneCentroid(zone: pcbnew.ZONE) -> pcbnew.VECTOR2I:
+        items = []
+        for outline in [zone.Outline().Outline(i) for i in range(zone.Outline().OutlineCount())]:
+            p = shapely.geometry.Polygon([outline.CPoint(i) for i in range(outline.PointCount())])
+            items.append(p)
+        polygon = shapely.ops.unary_union(items)
+        return pcbnew.VECTOR2I(*[int(x) for x in polygon.centroid.coords[0]])
+    return list([x for x in boardCollection if fitsIn(zoneCentroid(x), sourceArea)])
 
 def getBBoxWithoutContours(edge):
     width = edge.GetWidth()
@@ -114,23 +131,25 @@ def findBoundingBox(edges):
 
 def findBoardBoundingBox(board, sourceArea=None):
     """
-    Returns a bounding box (wxRect) of all Edge.Cuts items either in
-    specified source area (wxRect) or in the whole board
+    Returns a bounding box (BOX2I) of all Edge.Cuts items either in
+    specified source area (BOX2I) or in the whole board
     """
     edges = collectEdges(board, Layer.Edge_Cuts, sourceArea)
     return findBoundingBox(edges)
 
 def rectCenter(rect):
     """
-    Given a wxRect return its center
+    Given a BOX2I return its center
     """
-    return wxPoint(rect.GetX() + rect.GetWidth() // 2, rect.GetY() + rect.GetHeight() // 2)
+    return toKiCADPoint((rect.GetX() + rect.GetWidth() // 2, rect.GetY() + rect.GetHeight() // 2))
 
 def rectByCenter(center, width, height):
     """
-    Given a center point and size, return wxRect
+    Given a center point and size, return BOX2I
     """
-    return wxRect(center[0] - width // 2, center[1] - height // 2, width, height)
+    return BOX2I(
+        toKiCADPoint((center[0] - width // 2, center[1] - height // 2)),
+        toKiCADPoint((width, height)))
 
 def normalize(vector):
     """ Return a vector with unit length """
@@ -152,19 +171,19 @@ def linestringToSegments(linestring):
 
 def tl(rect):
     """ Return top left corner of rect """
-    return wxPoint(rect.GetX(), rect.GetY())
+    return toKiCADPoint((rect.GetX(), rect.GetY()))
 
 def tr(rect):
     """ Return top right corner of rect """
-    return wxPoint(rect.GetX() + rect.GetWidth(), rect.GetY())
+    return toKiCADPoint((rect.GetX() + rect.GetWidth(), rect.GetY()))
 
 def br(rect):
     """ Return bottom right corner of rect """
-    return wxPoint(rect.GetX() + rect.GetWidth(), rect.GetY() + rect.GetHeight())
+    return toKiCADPoint((rect.GetX() + rect.GetWidth(), rect.GetY() + rect.GetHeight()))
 
 def bl(rect):
     """ Return bottom left corner of rect """
-    return wxPoint(rect.GetX(), rect.GetY() + rect.GetHeight())
+    return toKiCADPoint((rect.GetX(), rect.GetY() + rect.GetHeight()))
 
 def removeComponents(board, references):
     """
@@ -229,7 +248,8 @@ def shpBBoxExpand(box: Box, x: float, y: Optional[float]=None) -> Box:
 
 def shpBoxToRect(box):
     box = list([int(x) for x in box])
-    return wxRect(box[0], box[1], box[2] - box[0], box[3] - box[1])
+    return BOX2I(toKiCADPoint((box[0], box[1])),
+                 toKiCADPoint((box[2] - box[0], box[3] - box[1])))
 
 def rectToShpBox(rect):
     return shapely.geometry.box(rect.GetX(), rect.GetY(),
@@ -238,6 +258,18 @@ def rectToShpBox(rect):
 def isLinestringCyclic(line):
     c = line.coords
     return c[0] == c[-1] or isinstance(line, LinearRing)
+
+def constructArrow(origin, direction, distance: float, tipSize: float) -> shapely.LineString:
+    origin = np.array(origin)
+    direction = np.array(direction)
+
+    endpoint = origin + direction * distance
+
+    tipEndpoint1 = endpoint + tipSize / 2 * (-direction - np.array([-direction[1], direction[0]]))
+    tipEndpoint2 = endpoint + tipSize / 2 * (-direction + np.array([-direction[1], direction[0]]))
+
+    arrow = shapely.LineString([origin, endpoint, tipEndpoint1, tipEndpoint2, endpoint])
+    return arrow
 
 def fromOpt(object, default):
     """
@@ -249,7 +281,7 @@ def isBottomLayer(layer):
     """
     Decide if layer is a bottom layer
     """
-    return str(layer).startswith("Layer.B_")
+    return layer.name.startswith("B_")
 
 def commonPoints(lines):
     """
@@ -276,21 +308,42 @@ def isVertical(start, end):
 
 def resolveAnchor(anchor):
     """
-    Given a string anchor name, return a function that transforms wxRect into
-    a wxPoint
+    Given a string anchor name, return a function that transforms BOX2I into
+    a VECTOR2I
     """
     choices = {
-        "tl": lambda x: x.GetPosition(),
-        "tr": lambda x: x.GetPosition() + wxPoint(x.GetWidth(), 0),
-        "bl": lambda x: x.GetPosition() + wxPoint(0, x.GetHeight()),
-        "br": lambda x: x.GetPosition() + wxPoint(x.GetWidth(), x.GetHeight()),
-        "mt": lambda x: x.GetPosition() + wxPoint(x.GetWidth() / 2, 0),
-        "mb": lambda x: x.GetPosition() + wxPoint(x.GetWidth() / 2, x.GetHeight()),
-        "ml": lambda x: x.GetPosition() + wxPoint(0, x.GetHeight() / 2),
-        "mr": lambda x: x.GetPosition() + wxPoint(x.GetWidth(), x.GetHeight() / 2),
-        "c":  lambda x: x.GetPosition() + wxPoint(x.GetWidth() / 2, x.GetHeight() / 2)
+        "tl": lambda x: x.GetPosition() + toKiCADPoint((0, 0)),
+        "tr": lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth(), 0)),
+        "bl": lambda x: x.GetPosition() + toKiCADPoint((0, x.GetHeight())),
+        "br": lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth(), x.GetHeight())),
+        "mt": lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth() / 2, 0)),
+        "mb": lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth() / 2, x.GetHeight())),
+        "ml": lambda x: x.GetPosition() + toKiCADPoint((0, x.GetHeight() / 2)),
+        "mr": lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth(), x.GetHeight() / 2)),
+        "c":  lambda x: x.GetPosition() + toKiCADPoint((x.GetWidth() / 2, x.GetHeight() / 2))
     }
     return choices[anchor]
+
+def splitOn(input: str, predicate: Callable[[str], bool]) \
+        -> Tuple[str, str]:
+    """
+    Split a string into a head fullfilling predicate and the rest
+    """
+    left = ""
+    for i, x in enumerate(input):
+        if predicate(x):
+            left += x
+        else:
+            break
+    return left, input[i:]
+
+def splitOnReverse(input: str, predicate: Callable[[str], bool]) \
+        -> Tuple[str, str]:
+    """
+    Split a string into a tail fullfilling predicate and the remaning head
+    """
+    tail, head = splitOn(input[::-1], predicate)
+    return head[::-1], tail[::-1]
 
 def indexOf(list, predicate):
     """
@@ -335,9 +388,42 @@ def fakeKiCADGui():
     import wx
     import os
 
+    if hasattr(wx, "DisableAsserts"):
+        wx.DisableAsserts()
+
     if os.name != "nt" and os.environ.get("DISPLAY", "").strip() == "":
         return None
 
-    app = wx.App()
-    app.InitLocale()
-    return app
+    # Originally, we created wx App and initiated the locale. However, the only
+    # purpose of this was to supress the warnings from KiCAD. It seems that the
+    # existence of partially initiated app breaks some functions (e.g., the
+    # Excellon writer). Therefore, instead of initiating the app, as shown
+    # below, we simply redirect stdout/stderr to /dev/null and allow only for
+    # output via sys.stdout and sys.stderr.
+    # app = wx.App()
+    # app.InitLocale()
+    # return app
+
+    sys.stdout = os.fdopen(os.dup(1), "w")
+    sys.stderr = os.fdopen(os.dup(2), "w")
+
+    os.dup2(os.open(os.devnull,os.O_RDWR), 1)
+    os.dup2(os.open(os.devnull,os.O_RDWR), 2)
+
+    return None
+
+def execute_with_debug(procedure, kwargs):
+    debug = kwargs["debug"]
+    del kwargs["debug"]
+
+    if debug:
+        traceback.print_exc(file=sys.stderr)
+
+    try:
+        return procedure(**kwargs)
+    except Exception as e:
+        sys.stderr.write(f"An error occurred: {e}\n")
+        sys.stderr.write("No output files produced\n")
+        if debug:
+            raise e from None
+        sys.exit(1)

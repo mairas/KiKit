@@ -6,17 +6,18 @@ KiKit is a Python library, KiCAD plugin and  a CLI tool to automate several
 tasks in a standard KiCAD workflow like:
 
 - panelization of both, regular and oddly shaped, boards (see
-  [examples](doc/examples.md))
+  [examples](https://yaqwsx.github.io/KiKit/latest/panelization/examples/))
 - automated exporting manufacturing data based on manufacturer presets
 - multi-board project in KiCAD
 - building board presentation pages (see [an example presentation page generated
   by KiKit](https://roboticsbrno.github.io/RB0002-BatteryPack))
 
-![KiKit Promo](https://github.com/yaqwsx/KiKit/blob/master/doc/resources/promo.jpg?raw=true)
+![KiKit Promo](https://github.com/yaqwsx/KiKit/blob/master/docs/resources/promo.jpg?raw=true)
 
 ## Do You Enjoy KiKit or Does It Save You Time?
 
 Then definitely consider:
+
 - [**supporting me on GitHub Sponsors**](https://github.com/sponsors/yaqwsx)
 - or become my [Patreon](https://patreon.com/yaqwsx),
 - or buy me a coffee: [![ko-fi](https://www.ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/E1E2181LU)
@@ -32,17 +33,13 @@ PS: Be sure to check out my other KiCAD & PCB related projects:
 
 ## Installation
 
-KiKit is available as a [PyPi package](https://pypi.org/project/KiKit/),
-therefore, you can install it via pip:
+KiKit is available as a [PyPi package](https://pypi.org/project/KiKit/).
+However, due to packaging of KiCAD, installation on some platforms requires
+usage of specific Python interpreter.
 
-```
-pip3 install kikit
-```
-
-Then you can install the Pcbnew action plugins via KiCAD's PCM.
-
-For more detailed instructions with steps to enable GUI plugins, please see the
-[installation guide](doc/installation.md).
+Please follow the detailed [installation
+guide](https://yaqwsx.github.io/KiKit/latest/installation/intro/) that covers
+installation based on the platform you use.
 
 ## Why Should I Use It?
 
@@ -69,24 +66,34 @@ manufacturing data and board presentation pages.
 - compared to hand-creation of panels, your panels will pass DRC (as tracks from
   different instances of the same board have distinct nets when using KiKit)
 - if you have multiple boards in a single file, you can split them
-- simplifying [multi-board project in KiCAD](doc/multiboard.md)
-- [automated export of gerbers and assembly data](doc/fabrication.md)
-- [3D printed self-registering solder paste stencils](doc/stencil.md)
-- [steel stencils with alignment jig](doc/stencil.md)
+- simplifying [multi-board project in KiCAD](https://yaqwsx.github.io/KiKit/latest/multiboard/)
+- [automated export of gerbers and assembly data](https://yaqwsx.github.io/KiKit/latest/fabrication/intro/)
+- [3D printed self-registering solder paste stencils](https://yaqwsx.github.io/KiKit/upstream/latest/stencil/#3d-printed-stencils)
+- [steel stencils with alignment jig](https://yaqwsx.github.io/KiKit/latest/stencil/#steel-stencils)
 - create powerfull shell scrips or Makefiles which automates your workflow...
-- ...or invoke the functionality via [GUI in KiCAD](doc/plugins.md).
+- ...or invoke the functionality via [GUI in KiCAD](https://yaqwsx.github.io/KiKit/latest/panelization/gui/).
 
 ## How To Use It?
 
-Read the [CLI documentation](doc/cli.md) and the [panelize
-documentation](doc/panelization.md). Also don't miss the
-[examples](doc/examples.md). There is also a quick not on how to use
-[panelization action plugin](doc/panelizeGui.md). If you are interested in
-generating solder paste stencils, see [Stencil documentation](doc/stencil.md)
+Start with reading the [panelization
+documentation](https://yaqwsx.github.io/KiKit/latest/panelization/intro/). This
+page will you guide through CLI, GUI and scripting usage. Also don't miss the
+[examples](https://yaqwsx.github.io/KiKit/latest/panelization/examples/).
+There is also a quick note on how to use [panelization action
+plugin](https://yaqwsx.github.io/KiKit/latest/panelization/gui/). If you are
+interested in generating solder paste stencils, see [Stencil
+documentation](https://yaqwsx.github.io/KiKit/latest/stencil/)
+
+## Acknowledgements
+
+The project is supported by:
+
+- [My GitHub sponsors](https://github.com/sponsors/yaqwsx) and
+- [<img src="https://nlnet.nl/logo/banner.svg" width="150"/>](https://nlnet.nl/project/KiKit/#ack)
 
 ## KiKit Is Broken or Does Not Work as Expected
 
-Please, first check [FAQ](doc/faq.md). If you have not found answer for your
+Please, first check [FAQ](https://yaqwsx.github.io/KiKit/latest/faq/). If you have not found answer for your
 problem there, feel free to open an issue on GitHub.
 
 If you would like to have a feature in KiKit that is currently not on a roadmap,

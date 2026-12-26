@@ -11,12 +11,12 @@ KString = Union[str, pcbnew.UTF8]
 def readKiKitProps(footprint):
     """
     Given a footprint, returns a string containing KiKit annotations.
-    Annotations are in FP_TEXT starting with prefix `KIKIT:`.
+    Annotations are in fields starting with prefix `KIKIT:`.
 
     Returns a dictionary of key-value pairs.
     """
     for x in footprint.GraphicalItems():
-        if not isinstance(x, pcbnew.FP_TEXT):
+        if not isinstance(x, pcbnew.PCB_FIELD) and not isinstance(x, pcbnew.PCB_TEXT):
             continue
         text = x.GetText()
         if text.startswith("KIKIT:"):
@@ -27,21 +27,24 @@ class KiKitAnnotation:
     pass
 
 class TabAnnotation(KiKitAnnotation):
-    def __init__(self, ref, origin, direction, width, maxLength=fromMm(100)):
+    def __init__(self, ref, origin, direction, width, maxLength=fromMm(100), props={}):
         self.ref = ref
         self.origin = origin
         self.direction = direction
         self.width = width
         self.maxLength = maxLength
+        self.props = props
 
     @staticmethod
     def fromFootprint(footprint):
         origin = footprint.GetPosition()
-        radOrientaion = footprint.GetOrientationRadians()
-        direction = (np.cos(radOrientaion), -np.sin(radOrientaion))
+        radOrientation = footprint.GetOrientation().AsRadians()
+        direction = (np.cos(radOrientation), -np.sin(radOrientation))
         props = readKiKitProps(footprint)
+        if "width" not in props:
+            raise ValueError("Tab annotation must a KiKit annotation text with 'width' property defined")
         width = units.readLength(props["width"])
-        return TabAnnotation(footprint.GetReference(), origin, direction, width)
+        return TabAnnotation(footprint.GetReference(), origin, direction, width, props=props)
 
 class AnnotationReader:
     """
@@ -90,7 +93,7 @@ class AnnotationReader:
     def convertToAnnotation(self, footprint: pcbnew.FOOTPRINT) -> List[KiKitAnnotation]:
         """
         Given a footprint, convert it into an annotation. One footprint might
-        represent a zero or multiple annotations, so this function returns a list.
+        represent zero or multiple annotations, so this function returns a list.
         """
         info = footprint.GetFPID()
         lib = str(info.GetLibNickname())
@@ -104,8 +107,15 @@ class AnnotationReader:
 
     @staticmethod
     def getDefault() -> AnnotationReader:
+        """
+        Return AnnotationReader object initialized with default annotations registered
+        """
         r = AnnotationReader()
         r.registerTab("kikit", "Tab")
         r.registerBoard("kikit", "Board")
+
+        # Since KiCAD 7.0 the plugins installed via the Plugin and Content Manager get prepended with `PCM_`
+        r.registerTab("PCM_kikit", "Tab")
+        r.registerBoard("PCM_kikit", "Board")
         return r
 
